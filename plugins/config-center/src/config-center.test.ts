@@ -285,3 +285,203 @@ test('main without output parameter defaults to process streams', async () => {
   assert.equal(code, 0);
   removeConfig('demo');
 });
+
+test('get --json outputs pure JSON with redacted values and no plaintext leak', async () => {
+  const secret = '{{SECRET_json_12345}}';
+  writeConfig('demo', { TOKEN: secret, PORT: 5432, EMPTY: '' });
+  try {
+    const single = await runMain(['get', 'demo', 'TOKEN', '--json']);
+    assert.equal(single.code, 0);
+    assert.equal(single.stdout.includes(secret), false);
+    assert.deepEqual(JSON.parse(single.stdout), {
+      plugin: 'demo',
+      key: 'TOKEN',
+      set: true,
+      value: maskFully(secret),
+      length: secret.length,
+    });
+
+    const missing = await runMain(['get', 'demo', 'ABSENT', '--json']);
+    assert.equal(missing.code, 0);
+    assert.deepEqual(JSON.parse(missing.stdout), {
+      plugin: 'demo',
+      key: 'ABSENT',
+      set: false,
+      value: null,
+    });
+
+    const all = await runMain(['get', 'demo', '--json']);
+    assert.equal(all.code, 0);
+    assert.equal(all.stdout.includes(secret), false);
+    assert.deepEqual(JSON.parse(all.stdout), {
+      plugin: 'demo',
+      configured: true,
+      values: {
+        TOKEN: maskFully(secret),
+        PORT: 5432,
+        EMPTY: null,
+      },
+    });
+  } finally {
+    removeConfig('demo');
+  }
+});
+
+test('get --json reports unconfigured plugin cleanly', async () => {
+  const res = await runMain(['get', 'ghost', '--json']);
+  assert.equal(res.code, 0);
+  assert.deepEqual(JSON.parse(res.stdout), {
+    plugin: 'ghost',
+    configured: false,
+    values: {},
+  });
+});
+
+test('show --json mirrors get --json', async () => {
+  const secret = '{{SECRET_show_json}}';
+  writeConfig('demo', { TOKEN: secret });
+  try {
+    const res = await runMain(['show', 'demo', '--json']);
+    assert.equal(res.code, 0);
+    assert.equal(res.stdout.includes(secret), false);
+    assert.deepEqual(JSON.parse(res.stdout), {
+      plugin: 'demo',
+      configured: true,
+      values: { TOKEN: maskFully(secret) },
+    });
+  } finally {
+    removeConfig('demo');
+  }
+});
+
+test('check is non-blocking and reports no_config with exit 1', async () => {
+  const res = await runMain(['check', 'ghost']);
+  assert.equal(res.code, 1);
+  assert.equal(res.stderr, '');
+  assert.match(res.stdout, /^status: no_config/m);
+  assert.match(res.stdout, /^next: config-center edit ghost$/m);
+});
+
+test('check reports ready with exit 0 when config has values', async () => {
+  const secret = '{{SECRET_check_ready}}';
+  writeConfig('demo', { TOKEN: secret, URL: 'https://example.com' });
+  try {
+    const res = await runMain(['check', 'demo']);
+    assert.equal(res.code, 0);
+    assert.equal(res.stderr, '');
+    assert.equal(res.stdout.includes(secret), false);
+    assert.match(res.stdout, /^status: ready/m);
+    assert.match(res.stdout, /^keys: TOKEN, URL/m);
+  } finally {
+    removeConfig('demo');
+  }
+});
+
+test('check --spec validates required keys and supports --json without leaking secrets or cache paths', async () => {
+  const specPath = join(sandbox, 'toolx.spec.json');
+  writeFileSync(
+    specPath,
+    JSON.stringify({
+      plugin: 'toolx-check',
+      command: 'toolx',
+      env: { TOOLX_URL: 'url', TOOLX_TOKEN: 'token' },
+      requiredKeys: ['url'],
+      requiredAny: [['password', 'token']],
+      form: { root: 'page', elements: {} },
+    }),
+    'utf-8',
+  );
+
+  const secret = '{{SECRET_spec_token_99}}';
+  try {
+    writeConfig('toolx-check', { url: 'https://toolx.example.com' });
+    const missingText = await runMain(['check', 'toolx-check', '--spec', specPath]);
+    assert.equal(missingText.code, 1);
+    assert.equal(missingText.stderr, '');
+    assert.match(missingText.stdout, /^status: missing_keys/m);
+    assert.match(missingText.stdout, /^missing: password \/ token/m);
+    assert.match(missingText.stdout, /^next: config-center edit --spec /m);
+
+    const missingJson = await runMain(['check', 'toolx-check', '--spec', specPath, '--json']);
+    assert.equal(missingJson.code, 1);
+    assert.equal(missingJson.stderr, '');
+    const parsedMissing = JSON.parse(missingJson.stdout);
+    assert.equal(parsedMissing.status, 'missing_keys');
+    assert.deepEqual(parsedMissing.missingKeys, ['password / token']);
+
+    writeConfig('toolx-check', { url: 'https://toolx.example.com', token: secret });
+    const readyJson = await runMain(['check', 'toolx-check', '--spec', specPath, '--json']);
+    assert.equal(readyJson.code, 0);
+    assert.equal(readyJson.stderr, '');
+    assert.equal(readyJson.stdout.includes(secret), false);
+    assert.equal(readyJson.stdout.includes(cacheRootDir), false);
+    const parsedReady = JSON.parse(readyJson.stdout);
+    assert.equal(parsedReady.plugin, 'toolx-check');
+    assert.equal(parsedReady.status, 'ready');
+    assert.equal(parsedReady.configured, true);
+    assert.deepEqual(parsedReady.missingKeys, []);
+    assert.equal(parsedReady.next, null);
+  } finally {
+    removeConfig('toolx-check');
+  }
+});
+
+test('check rejects mismatched spec plugin name', async () => {
+  const specPath = join(sandbox, 'other.spec.json');
+  writeFileSync(
+    specPath,
+    JSON.stringify({
+      plugin: 'other-plugin',
+      form: { root: 'page', elements: {} },
+    }),
+    'utf-8',
+  );
+  const res = await runMain(['check', 'wrong-plugin', '--spec', specPath]);
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /does not match/);
+});
+
+test('--help lists core commands and hides legacy aliases', async () => {
+  const res = await runMain(['--help']);
+  assert.equal(res.code, 0);
+  assert.match(res.stdout, /\bget\b/);
+  assert.match(res.stdout, /\bcheck\b/);
+  assert.match(res.stdout, /\bedit\b/);
+  assert.match(res.stdout, /\brun\b/);
+  assert.equal(/\bshow\b/.test(res.stdout), false);
+  assert.equal(/\binit\b/.test(res.stdout), false);
+  assert.equal(/\bform\b/.test(res.stdout), false);
+});
+
+test('--json mode returns pure JSON errors on invalid args, missing spec, and corrupt config', async () => {
+  const badFlag = await runMain(['get', 'demo', '--bogus', '--json']);
+  assert.equal(badFlag.code, 1);
+  assert.equal(badFlag.stderr, '');
+  assert.equal(JSON.parse(badFlag.stdout).ok, false);
+  assert.equal(JSON.parse(badFlag.stdout).code, 'INVALID_ARGS');
+
+  const badSpec = await runMain(['check', 'demo', '--spec', '/nonexistent/spec.json', '--json']);
+  assert.equal(badSpec.code, 1);
+  assert.equal(badSpec.stderr, '');
+  assert.equal(JSON.parse(badSpec.stdout).ok, false);
+  assert.equal(JSON.parse(badSpec.stdout).code, 'CONFIG_MISSING');
+
+  mkdirSync(configStore.configDir('corrupt-json-demo'), { recursive: true });
+  writeFileSync(configStore.configPath('corrupt-json-demo'), '{bad', 'utf-8');
+  try {
+    const badCfg = await runMain(['get', 'corrupt-json-demo', '--json']);
+    assert.equal(badCfg.code, 1);
+    assert.equal(badCfg.stderr, '');
+    const parsed = JSON.parse(badCfg.stdout);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.code, 'CONFIG_INVALID');
+    assert.match(parsed.error, /corrupt-json-demo/);
+    assert.equal(badCfg.stdout.includes(cacheRootDir), false);
+  } finally {
+    removeConfig('corrupt-json-demo');
+  }
+
+  const missingJson = await runMain(['check', 'ghost-none', '--json']);
+  assert.equal(missingJson.code, 1);
+  assert.equal(JSON.parse(missingJson.stdout).verificationSummary, null);
+});

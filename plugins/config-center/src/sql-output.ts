@@ -11,7 +11,7 @@
  * non-row result looks like.
  */
 
-export const DEFAULT_ROW_LIMIT = 1;
+export const DEFAULT_ROW_LIMIT = 20;
 export const DEFAULT_COL_WIDTH = 40;
 
 export type RowFormat = 'table' | 'json' | 'csv' | 'compact';
@@ -82,24 +82,38 @@ export interface QueryOptions {
  * plugins. Invalid input exits with the message the caller prints; there is no
  * partial-parse fallback.
  */
-export function resolveQueryOptions(opts: RawQueryOptions): QueryOptions {
+function defaultSqlError(msg: string): never {
+  console.error(`Error: ${msg}`);
+  process.exit(1);
+}
+
+export function resolveQueryOptions(
+  opts: RawQueryOptions,
+  onError: (msg: string, code: string) => never = defaultSqlError,
+): QueryOptions {
   let params: unknown[] = [];
   if (opts.params) {
+    let parsed: unknown;
     try {
-      params = JSON.parse(opts.params) as unknown[];
+      parsed = JSON.parse(opts.params);
     } catch (e) {
-      console.error(`Error: Invalid --params JSON: ${(e as Error).message}`);
-      process.exit(1);
+      return onError(`Invalid --params JSON: ${(e as Error).message}`, 'INVALID_PARAMS');
     }
+    if (!Array.isArray(parsed)) {
+      return onError('Invalid --params value: expected a JSON array (e.g. ["a", 1]).', 'INVALID_PARAMS');
+    }
+    params = parsed;
   }
 
   const rowLimit = parseInt(opts.limit, 10);
-  if (isNaN(rowLimit) || rowLimit < 0) {
-    console.error('Error: Invalid --limit value. Must be a non-negative integer.');
-    process.exit(1);
+  if (isNaN(rowLimit) || rowLimit < 0 || String(rowLimit) !== String(opts.limit).trim()) {
+    return onError('Invalid --limit value. Must be a non-negative integer.', 'INVALID_LIMIT');
   }
 
   const colWidth = parseInt(opts.colWidth, 10);
+  if (isNaN(colWidth) || colWidth <= 0 || String(colWidth) !== String(opts.colWidth).trim()) {
+    return onError('Invalid --col-width value. Must be a positive integer.', 'INVALID_COL_WIDTH');
+  }
 
   return { format: opts.format as RowFormat, params, rowLimit, colWidth };
 }
@@ -114,20 +128,21 @@ export function renderRows(
   options: Pick<QueryOptions, 'format' | 'rowLimit' | 'colWidth'>
 ): void {
   const { format, rowLimit, colWidth } = options;
-
-  if (rows.length === 0) {
-    console.log('(empty result set)');
-    return;
-  }
-
   const totalRows = rows.length;
   const truncated = rowLimit > 0 && totalRows > rowLimit;
   const displayRows = truncated ? rows.slice(0, rowLimit) : rows;
 
+  if (format === 'json') {
+    console.log(JSON.stringify({ rows: displayRows, totalRows, truncated }));
+    return;
+  }
+
+  if (totalRows === 0) {
+    console.log(format === 'compact' ? '(empty)' : '(empty result set)');
+    return;
+  }
+
   switch (format) {
-    case 'json':
-      console.log(JSON.stringify(displayRows));
-      break;
     case 'compact':
       console.log(formatCompact(displayRows, colWidth));
       break;
@@ -149,15 +164,26 @@ export function renderRows(
 
 // Write-protection guard: refuse data-modifying SQL unless the user has
 // explicitly confirmed and the caller passed --user-confirmed.
-export const WRITE_STATEMENT_PATTERN = /^\s*(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|RENAME)\b/i;
+export const WRITE_STATEMENT_PATTERN =
+  /^\s*(?:(?:--[^\r\n]*(?:\r?\n|$)|\/\*[\s\S]*?\*\/)\s*)*(?:(?:INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|RENAME|REPLACE|MERGE|CALL|GRANT|REVOKE)\b|WITH\b[\s\S]*\b(?:INSERT|UPDATE|DELETE|MERGE)\b)/i;
 
-export function assertWriteAllowed(sql: string, userConfirmed: boolean): void {
-  if (userConfirmed || !WRITE_STATEMENT_PATTERN.test(sql)) {
+function stripSqlLiteralsAndComments(sql: string): string {
+  // Preserve leading comments via WRITE_STATEMENT_PATTERN behavior only when not inside quotes;
+  // stripping single-quoted literals prevents false positives like WHERE action = 'delete'.
+  return sql.replace(/'(?:''|\\.|[^'\\])*'/g, "''");
+}
+
+export function assertWriteAllowed(
+  sql: string,
+  userConfirmed: boolean,
+  onError: (msg: string, code: string) => never = defaultSqlError,
+): void {
+  if (userConfirmed || !WRITE_STATEMENT_PATTERN.test(stripSqlLiteralsAndComments(sql))) {
     return;
   }
-  console.error(
-    'Error: Refusing write statement without --user-confirmed. ' +
-      'Show the exact SQL to the user, get explicit confirmation, then re-run with --user-confirmed.'
+  onError(
+    'Refusing write statement without --user-confirmed. ' +
+      'Show the exact SQL to the user, get explicit confirmation, then re-run with --user-confirmed.',
+    'WRITE_REFUSED',
   );
-  process.exit(1);
 }

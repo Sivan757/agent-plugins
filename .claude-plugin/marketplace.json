@@ -11,10 +11,10 @@
   },
   "plugins": [
     {
-      "name": "aliyunlog",
-      "version": "1.7.1",
-      "source": "./plugins/aliyunlog",
-      "description": "Enables AI to query Alibaba Cloud SLS (Log Service) logs via @alicloud/log Node.js SDK with environment and service-based quick lookup."
+      "name": "cn-official-document",
+      "version": "0.1.0",
+      "source": "./plugins/cn-official-document",
+      "description": "面向党政机关、企事业单位的中文公文全流程写作排版与党政培训汇报 PPT 生成插件。内置 od-word 与 od-ppt 两项自包含技能：od-word 依据《党政机关公文格式》（GB/T 9704-2012）支持通知、请示、报告、函、纪要、方案等文种的起草、版头/发文字号/主送机关/附件/版记/页码自动排版与合规检查修复；od-ppt 提供党政红金与政务蓝金双风格母版、12 种结构化版式及逐页演讲稿生成。"
     },
     {
       "name": "config-center",
@@ -26,49 +26,25 @@
       "name": "consulting-advisor",
       "version": "0.1.0",
       "source": "./plugins/consulting-advisor",
-      "description": "Structured cross-domain consulting for problem solving and cognitive upgrade. Use when the user asks for advice, diagnosis, planning, strategy, career/job-search help, management, product/design/marketing, communication/PPT/writing, programming tradeoffs, decision-making, learning, or any ambiguous problem where the agent should identify domains, infer intent, select an authoritative framework, briefly teach it, ask clarifying questions before final recommendations, and apply the framework to the user's context."
+      "description": "全领域咨询顾问插件：通过领域识别、意图确认、权威思维模型检索与教学、框架应用与渐进提问解决复杂模糊问题。"
     },
     {
       "name": "database",
       "version": "0.2.0",
       "source": "./plugins/database",
-      "description": "Execute SQL against MySQL and PostgreSQL from one CLI — each connection carries its engine, and the database is optional, so a connection can describe a server and let each command pick the database. Multi-connection support, database/schema discovery, column listing, table location search, foreign-key tracing, table profiling, and a guard on write statements."
-    },
-    {
-      "name": "dsh-plugin-creator",
-      "version": "0.1.0",
-      "source": "./plugins/dsh-plugin-creator",
-      "description": "Author, package, install, and debug DeepSeek Harness (dsh) plugins from a separate repository. Covers the plugin module shape (apply / inject / Config), cordis.yml composition and patch overrides, bundle packaging (package.json dsh.bundle), dsh plugin add, tool / service / event registration, and git-install and distribution traps. Use when the user mentions a dsh plugin, DeepSeek Harness plugin, @deepseek-ai/dsh-*, cordis.yml, cordis.patch.yml, defineTool, dsh plugin add, or wants to build a dsh extension in their own repository."
-    },
-    {
-      "name": "dsh-workflow",
-      "version": "0.1.0",
-      "source": "./plugins/dsh-workflow",
-      "description": "DeepSeek Harness workflow bundle: Agent Notes hygiene, review standards, pre-push verification, CI flake reliability, docs lifecycle, simplification discovery, stacked PRs, prose standard, CoT-leakage trimming, bilingual docs, performance work, and browser GIF demos."
-    },
-    {
-      "name": "ecommerce-expert",
-      "version": "1.2.0",
-      "source": "./plugins/ecommerce-expert",
-      "description": "E-commerce platform API knowledge base — SHEIN (173 endpoints), a compiled Temu handbook (124 endpoints) with signing algorithms and integration patterns, and an offline Temu Partner Platform mirror of 232 captured documents (209 API + 23 developer guides)"
+      "description": "Unified CLI to query and inspect MySQL and PostgreSQL over saved connections, with schema discovery and write-statement protection."
     },
     {
       "name": "ffmpeg",
       "version": "0.1.0",
       "source": "./plugins/ffmpeg",
-      "description": "Generate, execute, and verify FFmpeg and ffprobe commands for video, audio, and image media processing. Use when the user needs to compress, transcode, trim, crop, scale, extract frames, create thumbnails, watermark, concatenate, create HLS, remove or extract audio, convert formats, denoise, normalize loudness, merge media, compose complex layouts, animate overlays, or view/edit metadata for video, audio, image, WebP, GIF, or APNG files."
+      "description": "Generate, run, and verify FFmpeg and ffprobe workflows for video, audio, and image processing."
     },
     {
       "name": "magick",
       "version": "0.2.0",
       "source": "./plugins/magick",
-      "description": "Image workflows for conversion, resizing, compression, normalization, clothing mockup overlays, watermarks, labels, contact sheets, chroma-key transparency and print cutouts, metadata, visual QA, and PDF/SVG rasterization with ImageMagick; local super-resolution and clarity enhancement with Real-ESRGAN; and AI background removal with withoutbg for transparent PNG/WebP assets — each verified so alpha, DPI metadata, and canvas placement survive the pipeline."
-    },
-    {
-      "name": "prompt-forge",
-      "version": "0.1.1",
-      "source": "./plugins/prompt-forge",
-      "description": "Image-generation prompt engineering library with a local SQLite database of 25k+ prompts across 12 sources. Use when the user needs to search, classify, template, evaluate, or manage image generation prompts, or when synthesizing a new prompt from retrieved examples. Ships a `pf` CLI backed by node:sqlite with FTS5 search, dedup, ratings, image links, and a minimal stats server."
+      "description": "Image processing workflows combining ImageMagick transforms, Real-ESRGAN upscaling, and withoutbg background removal with alpha and DPI verification."
     },
     {
       "name": "shopify-ai-toolkit",
@@ -81,9 +57,9 @@
     },
     {
       "name": "ticktick",
-      "version": "0.7.1",
+      "version": "1.0.0",
       "source": "./plugins/ticktick",
-      "description": "Manage TickTick (Dida365) tasks, projects, tags, habits, kanban columns, folders, focus sessions, and productivity statistics via the bundled CLI."
+      "description": "Manage TickTick (Dida365) tasks, projects, folders, kanban columns, tags, habits, focus sessions, and countdowns through the official dida CLI."
     },
     {
       "name": "understand-anything",

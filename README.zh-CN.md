@@ -20,32 +20,28 @@
 
 ## 你可以做什么
 
-- **排查线上问题** —— 按环境与服务在阿里云 SLS 日志里追一个错误
 - **查询数据** —— 用保存好的连接跑 MySQL 与 PostgreSQL 语句，支持 schema 发现与参数化取值
 - **处理媒体** —— 压缩、转换、缩放、放大图片、音频与视频，以及抠图
-- **找提示词** —— 在本地提示词库里检索、评分与合成生图提示词
+- **生成公文与演示文稿** —— 生成并校验符合 GB/T 9704 标准的中文公文 Word 与政务演示 PPT
 - **用框架做判断** —— 按问题所属领域选用权威模型，把模糊问题拆开
 - **推进个人事务** —— TickTick 的任务与习惯，不用再开另一个网页
-- **保持代码库健康** —— 评审标准、提交前检查、CI flake 诊断、文档与笔记治理、文案清理
 - **处理凭据** —— 读取一律脱敏，修改走本地浏览器表单，不必把密钥粘进对话
 
 ## 典型用法
 
 这类活是这套插件真正要解决的：
 
-- 「看看线上日志里最近的支付失败」
 - 「给我看 Postgres 里 orders 表的结构」
 - 「把这段 4K 素材压到 1080p，并确认能正常播放」
 - 「把这些商品图去背景」
+- 「起草并校验一份符合 GB/T 9704 规范的通知 Word」
 - 「给今天的发布清单建一个 TickTick 任务」
-- 「把这些重复的 shell 步骤沉淀成一个可复用技能」
 
 ## 环境要求
 
 - **Claude Code**，按[官方文档](https://docs.anthropic.com/en/docs/claude-code/setup)安装
-- **Node.js 22 或更新版本**，供带 CLI 的插件使用。它们以
-  `node ${CLAUDE_PLUGIN_ROOT}/dist/<plugin>.mjs` 运行；`prompt-forge` 使用了内置的
-  `node:sqlite`，版本下限由此而来
+- **Node.js 22 或更新版本**，供带 CLI 的插件使用（以
+  `node ${CLAUDE_PLUGIN_ROOT}/dist/<plugin>.mjs` 运行）
 
 只带 skill 的插件，除 Claude Code 外没有额外要求。
 
@@ -72,17 +68,11 @@
 
 ## 插件清单
 
-### 观测系统
-
-| 插件 | 作用 |
-| --- | --- |
-| [aliyunlog](plugins/aliyunlog) | 查询阿里云 SLS 日志，支持按环境与服务定位 |
-
 ### 查询数据
 
 | 插件 | 作用 |
 | --- | --- |
-| [database](plugins/database) | 跨多个已保存连接执行 MySQL 与 PostgreSQL 语句——每个连接自带引擎类型——支持库/schema 发现、列清单、表画像，并拦截写语句 |
+| [database](plugins/database) | 跨多个已保存连接执行 MySQL 与 PostgreSQL 语句——每个连接自带引擎类型——支持库/schema 发现、列清单、表检查，并拦截写语句 |
 
 ### 处理媒体
 
@@ -91,11 +81,11 @@
 | [ffmpeg](plugins/ffmpeg) | 构建并校验视频、音频、图像的 FFmpeg 与 ffprobe 命令 |
 | [magick](plugins/magick) | 构建 ImageMagick 工作流——转换、缩放、样图、合成，并把 Real-ESRGAN 放大与 withoutbg 抠图作为同一条流水线里可校验的步骤 |
 
-### 管理提示词
+### 公文与政务文稿
 
 | 插件 | 作用 |
 | --- | --- |
-| [prompt-forge](plugins/prompt-forge) | 在本地 2.5 万+ 条提示词库中检索、归类、评分与合成生图提示词 |
+| [cn-official-document](plugins/cn-official-document) | 生成并校验符合 GB/T 9704 标准的中文公文 Word 与政务演示 PPT |
 
 ### 获取建议
 
@@ -107,14 +97,7 @@
 
 | 插件 | 作用 |
 | --- | --- |
-| [ticktick](plugins/ticktick) | 管理 TickTick 的任务、项目、标签、习惯、看板列与专注记录 |
-
-### 在 DeepSeek Harness 上工作
-
-| 插件 | 作用 |
-| --- | --- |
-| [dsh-workflow](plugins/dsh-workflow) | 评审标准、提交前检查、CI flake 诊断、文档生命周期、Agent Notes 治理、文案与简化清理、堆叠 PR、浏览器 GIF 演示 |
-| [dsh-plugin-creator](plugins/dsh-plugin-creator) | 在独立仓库里开发、打包、安装、调试 DeepSeek Harness 插件 |
+| [ticktick](plugins/ticktick) | 通过官方 dida CLI 管理 TickTick 的任务、项目、标签、习惯、看板列与专注记录 |
 
 ### 管理凭据
 
@@ -142,7 +125,9 @@ node "${CLAUDE_PLUGIN_ROOT}/dist/config-center.mjs" edit database # 通用编辑
 
 **插件说还没有任何配置。** 这时 agent 应该替你打开配置表单。如果它没有，就让 agent 打开该插件自己的表单（`config --ui`）。配置存放在 `~/.cache/agent-plugins/<plugin>/config.json`，绝不会落在你的项目里。
 
-**内置 CLI 报模块错误。** `aliyunlog`、`config-center`、`database`、`prompt-forge`、`ticktick` 都是以 Node 程序运行的，需要 Node.js 22 或更新版本。只带 skill 的插件没有这个要求。
+**内置 CLI 报模块错误。** `config-center`、`database` 都是以 Node 程序运行的，需要 Node.js 22 或更新版本。只带 skill 的插件没有这个要求。
+
+**`ticktick` 提示找不到 `dida`。** 该插件驱动官方的 [`@suibiji/dida-cli`](https://www.npmjs.com/package/@suibiji/dida-cli)，自身不再内置 CLI。先执行一次 `npm install -g @suibiji/dida-cli` 安装，再用 `dida auth login` 登录。
 
 **会话里看不到某个插件。** 用 `/plugin` 查看已安装与已启用的插件；会话进行中才安装的插件需要重启。
 

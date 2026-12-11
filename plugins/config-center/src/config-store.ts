@@ -1,7 +1,7 @@
 import { readFile, rename, open, unlink } from 'fs/promises';
 import { chmodSync, existsSync, mkdirSync, statSync } from 'fs';
 import { randomUUID } from 'crypto';
-import { dirname, join } from 'path';
+import { dirname, join, resolve } from 'path';
 import { homedir } from 'os';
 import { PluginError } from './errors.js';
 
@@ -309,4 +309,20 @@ export async function requireConfig<T extends Record<string, unknown>>(
     throw new PluginError('No config found', 'CONFIG_MISSING');
   }
   return config;
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Redact any substring that looks like a cache path from a message.
+ * Used as defense-in-depth for error output so the cache path never leaks
+ * even if an upstream error message happens to include it.
+ */
+export function redactCachePath(message: string): string {
+  let safe = message.replace(/\S*\.cache[/\\]\S*/g, '<redacted>');
+  const root = resolve(cacheRoot());
+  safe = safe.replace(new RegExp(`${escapeRegExp(root)}\\S*`, 'g'), '<redacted>');
+  return safe;
 }

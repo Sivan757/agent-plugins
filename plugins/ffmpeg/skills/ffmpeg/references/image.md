@@ -34,9 +34,10 @@ Crop:
 ffmpeg -hide_banner -i input.jpg -vf "crop=800:800:100:0" output.jpg
 ```
 
-Generate thumbnail from video:
+Generate cover image or scaled thumbnail from video:
 
 ```bash
+ffmpeg -hide_banner -ss 00:00:03 -i input.mp4 -frames:v 1 -q:v 2 cover.jpg
 ffmpeg -hide_banner -ss 00:00:03 -i input.mp4 -frames:v 1 -vf "scale=640:-2" thumbnail.jpg
 ```
 

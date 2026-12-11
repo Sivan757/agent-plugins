@@ -3477,13 +3477,13 @@ var {
 
 // src/config-center.ts
 import { pathToFileURL } from "node:url";
-import { resolve as resolve2 } from "node:path";
+import { resolve as resolve3 } from "node:path";
 
 // src/config-store.ts
 import { readFile, rename, open, unlink } from "fs/promises";
 import { chmodSync, existsSync, mkdirSync, statSync } from "fs";
 import { randomUUID } from "crypto";
-import { dirname, join } from "path";
+import { dirname, join, resolve } from "path";
 import { homedir } from "os";
 
 // src/errors.ts
@@ -3554,7 +3554,7 @@ function tightenStoredConfig(name) {
   tightenModeSync(configPath(name), 384, "the stored configuration");
 }
 function delay(ms) {
-  return new Promise((resolve3) => setTimeout(resolve3, ms));
+  return new Promise((resolve4) => setTimeout(resolve4, ms));
 }
 var REPLACE_RETRY_CODES = /* @__PURE__ */ new Set(["EACCES", "EBUSY", "EPERM"]);
 var REPLACE_RETRY_LIMIT = 6;
@@ -3641,8 +3641,19 @@ async function saveConfig(name, data, options = {}) {
   }
   await writePluginFile(name, ["config.json"], JSON.stringify(finalData, null, 2) + "\n");
 }
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function redactCachePath(message) {
+  let safe = message.replace(/\S*\.cache[/\\]\S*/g, "<redacted>");
+  const root = resolve(cacheRoot());
+  safe = safe.replace(new RegExp(`${escapeRegExp(root)}\\S*`, "g"), "<redacted>");
+  return safe;
+}
 
 // src/redact.ts
+import { createHash } from "node:crypto";
+var FINGERPRINT_MIN_LENGTH = 16;
 var MAX_STRUCTURE_DEPTH = 3;
 function maskFully(value) {
   return "\u2022".repeat(value.length);
@@ -3677,11 +3688,21 @@ function redactStructure(prefix, value, options = {}) {
   };
   return walk(prefix, value, 0);
 }
+function fingerprintOf(value) {
+  return createHash("sha256").update(value, "utf8").digest("hex").slice(0, 10);
+}
+function fingerprintAll(values) {
+  const parts = values.map((value) => (value ?? "").trim()).filter(Boolean);
+  if (parts.length === 0) return void 0;
+  if (parts.some((part) => part.length < 8)) return void 0;
+  if (parts.join("").length < FINGERPRINT_MIN_LENGTH) return void 0;
+  return fingerprintOf(parts.join("\0"));
+}
 
 // src/launch-ui.ts
 import { createServer } from "node:http";
 import { readFileSync, existsSync as existsSync2, readdirSync } from "node:fs";
-import { dirname as dirname2, resolve } from "node:path";
+import { dirname as dirname2, resolve as resolve2 } from "node:path";
 import { exec } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -3797,11 +3818,11 @@ function loadBundledHTML() {
   const thisDir = typeof __dirname !== "undefined" ? __dirname : dirname2(fileURLToPath(import.meta.url));
   const candidates = [
     // Bundled plugin: <plugin>/dist/config-ui/dist/index.html
-    resolve(thisDir, "config-ui", "dist", "index.html"),
+    resolve2(thisDir, "config-ui", "dist", "index.html"),
     // Dev: plugins/config-center/src/ -> ../ui/dist/index.html
-    resolve(thisDir, "..", "ui", "dist", "index.html"),
+    resolve2(thisDir, "..", "ui", "dist", "index.html"),
     // Fallback: deeper nesting
-    resolve(thisDir, "..", "..", "ui", "dist", "index.html")
+    resolve2(thisDir, "..", "..", "ui", "dist", "index.html")
   ];
   for (const candidate of candidates) {
     if (existsSync2(candidate)) {
@@ -3871,8 +3892,8 @@ function launchUI(pluginName, options) {
   let resolved = false;
   let timeoutHandle;
   let serverPort = 0;
-  const done = new Promise((resolve3) => {
-    resolveDone = resolve3;
+  const done = new Promise((resolve4) => {
+    resolveDone = resolve4;
   });
   const settle = (value) => {
     if (resolved) return;
@@ -3881,8 +3902,8 @@ function launchUI(pluginName, options) {
     resolveDone(value);
   };
   let resolveReady;
-  const ready = new Promise((resolve3) => {
-    resolveReady = resolve3;
+  const ready = new Promise((resolve4) => {
+    resolveReady = resolve4;
   });
   const server = createServer(async (req, res) => {
     const url = req.url ?? "";
@@ -4028,8 +4049,8 @@ Run: cd src/config-center && npx vite build --config ui/vite.config.ts`);
     done,
     async close() {
       settle(false);
-      await new Promise((resolve3) => {
-        server.close(() => resolve3());
+      await new Promise((resolve4) => {
+        server.close(() => resolve4());
       });
     }
   };
@@ -4204,7 +4225,7 @@ async function runWithEnv(spec, options = {}) {
   const injected = envForConfig(spec, config);
   const baseEnv = options.baseEnv ?? process.env;
   const args = options.args ?? [];
-  return await new Promise((resolve3, reject) => {
+  return await new Promise((resolve4, reject) => {
     const child = spawn(spec.command, args, {
       env: { ...baseEnv, ...injected },
       stdio: "inherit",
@@ -4224,9 +4245,66 @@ async function runWithEnv(spec, options = {}) {
         reject(new ChildExitError(exitCode, spec.command));
         return;
       }
-      resolve3({ exitCode });
+      resolve4({ exitCode });
     });
   });
+}
+
+// src/verification.ts
+import { existsSync as existsSync3, readFileSync as readFileSync3 } from "node:fs";
+function verificationPath(name) {
+  return `${configDir(name)}/verification.json`;
+}
+function parse(raw) {
+  try {
+    const parsed = JSON.parse(raw);
+    return typeof parsed?.verifiedAt === "string" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+function readVerificationSync(name) {
+  const path = verificationPath(name);
+  if (!existsSync3(path)) return null;
+  try {
+    return parse(readFileSync3(path, "utf-8"));
+  } catch {
+    return null;
+  }
+}
+function assessCredentials(name, values, now = /* @__PURE__ */ new Date()) {
+  const fingerprint = fingerprintAll(values);
+  const verification = readVerificationSync(name);
+  if (!verification) {
+    return {
+      fingerprint,
+      verification: null,
+      changedSinceVerification: false,
+      summary: "These credentials have not been used successfully yet; a read-only call is the way to settle it."
+    };
+  }
+  const comparable = Boolean(fingerprint) && Boolean(verification.fingerprint);
+  const changed = comparable && fingerprint !== verification.fingerprint;
+  const age = now.getTime() - Date.parse(verification.verifiedAt);
+  const ageText = Number.isFinite(age) ? describeAge(age) : "at an unknown time";
+  const where = verification.endpoint ? ` against ${verification.endpoint}` : "";
+  let summary;
+  if (changed) {
+    summary = `These credentials have changed since they last worked (last success ${ageText}${where}), so a wrong or mis-pasted key is the first thing to check.`;
+  } else if (comparable) {
+    summary = `These same credentials worked ${ageText}${where}, so the key itself is unlikely to be the problem.`;
+  } else {
+    summary = `The last authenticated call succeeded ${ageText}${where}.`;
+  }
+  return { fingerprint, verification, changedSinceVerification: changed, summary };
+}
+function describeAge(ms) {
+  const minutes = Math.max(0, Math.round(ms / 6e4));
+  if (minutes < 1) return "moments ago";
+  if (minutes < 60) return `${minutes} minute${minutes === 1 ? "" : "s"} ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return `${hours} hour${hours === 1 ? "" : "s"} ago`;
+  return `${Math.round(hours / 24)} days ago`;
 }
 
 // src/config-center.ts
@@ -4234,43 +4312,138 @@ var defaultOutput3 = {
   stdout: (s) => process.stdout.write(s),
   stderr: (s) => process.stderr.write(s)
 };
-function buildProgram(output) {
-  const program2 = new Command();
-  program2.name("config-center").description(
-    "Manage plugin credentials and env config. Reads are always redacted; modifications require the HTML UI."
-  );
-  const configureCmd = (cmd) => {
-    cmd.configureOutput({
-      writeOut: (str) => output.stdout(str),
-      writeErr: (str) => output.stderr(str)
-    });
-    cmd.exitOverride();
-  };
-  configureCmd(program2);
-  program2.command("get <plugin> [key]").description(
-    "Print a redacted value for the requested key, or KEY=<not set> if absent. Without a key, prints all top-level keys redacted; nested objects are flattened to dotted paths so key names stay visible without plaintext."
-  ).action(async (plugin, key) => {
-    const config = await loadConfig(plugin);
-    if (key === void 0) {
-      if (!config) {
-        output.stdout("# no config\n");
+var ExitCodeError = class extends Error {
+  constructor(exitCode = 1) {
+    super();
+    this.exitCode = exitCode;
+  }
+  exitCode;
+};
+var MAX_JSON_REDACT_DEPTH = 3;
+function redactJsonValue(value, depth = 0) {
+  if (value === null || value === void 0 || value === "") {
+    return null;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) return [];
+    if (depth >= MAX_JSON_REDACT_DEPTH) {
+      return `<array: ${value.length} item${value.length === 1 ? "" : "s"}>`;
+    }
+    return value.map((item) => redactJsonValue(item, depth + 1));
+  }
+  if (typeof value === "object") {
+    const entries = Object.entries(value);
+    if (entries.length === 0) return {};
+    if (depth >= MAX_JSON_REDACT_DEPTH) {
+      return `<object: ${entries.length} key${entries.length === 1 ? "" : "s"}>`;
+    }
+    return Object.fromEntries(
+      entries.map(([k, v]) => [k, redactJsonValue(v, depth + 1)])
+    );
+  }
+  return maskFully(String(value));
+}
+function collectKeySummary(config) {
+  const setKeys = [];
+  const unsetKeys = [];
+  const secretPairs = [];
+  if (!config) {
+    return { setKeys, unsetKeys, secretValues: [] };
+  }
+  const walk = (path, current, depth) => {
+    if (current === null || current === void 0 || current === "") {
+      unsetKeys.push(path);
+      return;
+    }
+    if (typeof current === "number" || typeof current === "boolean") {
+      setKeys.push(path);
+      return;
+    }
+    if (Array.isArray(current)) {
+      if (current.length === 0) {
+        unsetKeys.push(path);
         return;
       }
-      for (const [k, v] of Object.entries(config)) {
-        for (const line of redactStructure(k, v, { lengths: true })) {
-          output.stdout(`${line}
-`);
-        }
+      if (depth >= MAX_JSON_REDACT_DEPTH) {
+        setKeys.push(path);
+        return;
+      }
+      current.forEach((item, index) => walk(`${path}[${index}]`, item, depth + 1));
+      return;
+    }
+    if (typeof current === "object") {
+      const entries = Object.entries(current);
+      if (entries.length === 0) {
+        unsetKeys.push(path);
+        return;
+      }
+      if (depth >= MAX_JSON_REDACT_DEPTH) {
+        setKeys.push(path);
+        return;
+      }
+      for (const [k, v] of entries) {
+        walk(`${path}.${k}`, v, depth + 1);
       }
       return;
     }
-    for (const line of redactStructure(key, config?.[key], { lengths: true })) {
-      output.stdout(`${line}
-`);
+    const text = String(current);
+    setKeys.push(path);
+    secretPairs.push([path, text]);
+  };
+  for (const [k, v] of Object.entries(config)) {
+    walk(k, v, 0);
+  }
+  secretPairs.sort((a, b) => a[0].localeCompare(b[0]));
+  return {
+    setKeys,
+    unsetKeys,
+    secretValues: secretPairs.map(([, val]) => val)
+  };
+}
+async function runGet(plugin, key, json, output) {
+  let config;
+  try {
+    config = await loadConfig(plugin);
+  } catch (err) {
+    if (err instanceof PluginError && err.code === "CONFIG_INVALID") {
+      throw new PluginError(
+        `Stored config for "${plugin}" is invalid JSON. Repair it via: config-center edit ${plugin}`,
+        "CONFIG_INVALID"
+      );
     }
-  });
-  program2.command("show <plugin>").description("Print all top-level keys redacted.").action(async (plugin) => {
-    const config = await loadConfig(plugin);
+    throw err;
+  }
+  if (json) {
+    if (key === void 0) {
+      output.stdout(
+        `${JSON.stringify({
+          plugin,
+          configured: Boolean(config),
+          values: config ? redactJsonValue(config) : {}
+        })}
+`
+      );
+      return;
+    }
+    const raw = config?.[key];
+    const set = raw !== null && raw !== void 0 && raw !== "";
+    const payload = {
+      plugin,
+      key,
+      set,
+      value: redactJsonValue(raw)
+    };
+    if (typeof raw === "string" && raw !== "") {
+      payload.length = raw.length;
+    }
+    output.stdout(`${JSON.stringify(payload)}
+`);
+    return;
+  }
+  if (key === void 0) {
     if (!config) {
       output.stdout("# no config\n");
       return;
@@ -4281,33 +4454,118 @@ function buildProgram(output) {
 `);
       }
     }
+    return;
+  }
+  for (const line of redactStructure(key, config?.[key], { lengths: true })) {
+    output.stdout(`${line}
+`);
+  }
+}
+async function runLaunchUI(plugin, specPath, output) {
+  const spec = specPath ? loadPluginSpec(resolve3(specPath)) : void 0;
+  if (spec && plugin && spec.plugin !== plugin) {
+    throw new PluginError(
+      `The spec file "${specPath}" stores its configuration under "${spec.plugin}", which does not match the plugin named on the command line ("${plugin}").`,
+      "CONFIG_INVALID"
+    );
+  }
+  const handle = launchUI(plugin, {
+    spec: spec?.form,
+    output,
+    open: !process.env.CC_UI_NO_OPEN,
+    timeoutMs: process.env.CC_UI_TIMEOUT_MS ? Number(process.env.CC_UI_TIMEOUT_MS) : void 0
   });
-  program2.command("init [plugin]").description("Bootstrap a plugin config directory and open the HTML UI.").option("--spec <file>", "Plugin spec JSON declaring the structured form to render").action(async (plugin, options) => {
-    const spec = options?.spec ? loadPluginSpec(resolve2(options.spec)).form : void 0;
-    const handle = launchUI(plugin, {
-      spec,
-      output,
-      open: !process.env.CC_UI_NO_OPEN,
-      timeoutMs: process.env.CC_UI_TIMEOUT_MS ? Number(process.env.CC_UI_TIMEOUT_MS) : void 0
+  await handle.ready;
+  await handle.done;
+}
+function buildProgram(output, jsonMode = false, onCommanderErr) {
+  const program2 = new Command();
+  program2.name("config-center").description(
+    "Manage plugin credentials and env config. Reads are always redacted; edits require the HTML UI."
+  );
+  const configureCmd = (cmd) => {
+    cmd.configureOutput({
+      writeOut: (str) => output.stdout(str),
+      writeErr: (str) => {
+        if (jsonMode && onCommanderErr) {
+          onCommanderErr(str);
+        } else {
+          output.stderr(str);
+        }
+      }
     });
-    await handle.ready;
-    await handle.done;
+    cmd.exitOverride();
+  };
+  configureCmd(program2);
+  program2.command("get <plugin> [key]").description("Print redacted config values (or KEY=<not set> if absent).").option("--json", "Output pure JSON with redacted values").action(async (plugin, key, options) => {
+    await runGet(plugin, key, Boolean(options?.json), output);
+  });
+  program2.command("check <plugin>").description("Non-blocking check of stored config and required keys (exits non-zero if incomplete).").option("--spec <file>", "Plugin spec JSON declaring required keys").option("--json", "Output pure JSON status").action(async (plugin, options) => {
+    const spec = options.spec ? loadPluginSpec(resolve3(options.spec)) : void 0;
+    if (spec && spec.plugin !== plugin) {
+      throw new PluginError(
+        `The spec file "${options.spec}" stores its configuration under "${spec.plugin}", which does not match the plugin named on the command line ("${plugin}").`,
+        "CONFIG_INVALID"
+      );
+    }
+    const config = await loadConfig(plugin);
+    const missingKeys = spec ? checkEnvReadiness(spec, config) : [];
+    const { setKeys, unsetKeys, secretValues } = collectKeySummary(config);
+    const assessment = assessCredentials(plugin, secretValues);
+    let status;
+    if (!config) {
+      status = "no_config";
+    } else if (spec) {
+      status = missingKeys.length === 0 ? "ready" : "missing_keys";
+    } else {
+      status = setKeys.length > 0 ? "ready" : "missing_keys";
+    }
+    const next = status === "ready" ? null : options.spec ? `config-center edit --spec ${options.spec} ${plugin}` : `config-center edit ${plugin}`;
+    if (options.json) {
+      output.stdout(
+        `${JSON.stringify({
+          plugin,
+          status,
+          configured: Boolean(config),
+          keys: setKeys,
+          unsetKeys,
+          missingKeys,
+          changedSinceVerification: assessment.changedSinceVerification,
+          verifiedAt: assessment.verification?.verifiedAt ?? null,
+          verificationSummary: status === "no_config" ? null : assessment.summary,
+          next
+        })}
+`
+      );
+    } else {
+      const lines = [`status: ${status}`];
+      if (missingKeys.length > 0) {
+        lines.push(`missing: ${missingKeys.join(", ")}`);
+      }
+      if (setKeys.length > 0) {
+        lines.push(`keys: ${setKeys.join(", ")}`);
+      }
+      if (unsetKeys.length > 0 && missingKeys.length === 0) {
+        lines.push(`unset: ${unsetKeys.join(", ")}`);
+      }
+      if (assessment.verification || status === "ready") {
+        lines.push(`verification: ${assessment.summary}`);
+      }
+      if (next) {
+        lines.push(`next: ${next}`);
+      }
+      output.stdout(`${lines.join("\n")}
+`);
+    }
+    if (status !== "ready") {
+      throw new ExitCodeError(1);
+    }
   });
   program2.command("edit [plugin]").description("Open the HTML UI to edit a plugin config. The sole modification path.").option("--spec <file>", "Plugin spec JSON declaring the structured form to render").action(async (plugin, options) => {
-    const spec = options?.spec ? loadPluginSpec(resolve2(options.spec)).form : void 0;
-    const handle = launchUI(plugin, {
-      spec,
-      output,
-      open: !process.env.CC_UI_NO_OPEN,
-      timeoutMs: process.env.CC_UI_TIMEOUT_MS ? Number(process.env.CC_UI_TIMEOUT_MS) : void 0
-    });
-    await handle.ready;
-    await handle.done;
+    await runLaunchUI(plugin, options?.spec, output);
   });
-  program2.command("run <plugin> [args...]").description(
-    "Run a CLI with the plugin's stored credentials injected as the environment variables its spec declares. The values go to the child process only; nothing is printed, nothing is written to the user's shell. The spec file declares the command, the variable mapping and the required keys. Example: config-center run --spec zentao.spec.json zentao bug --product=1"
-  ).requiredOption("--spec <file>", "Plugin spec JSON declaring form, command and env mapping").allowUnknownOption().action(async (plugin, args, options) => {
-    const spec = await loadPluginSpec(resolve2(options.spec));
+  program2.command("run <plugin> [args...]").description("Run a spec command with stored credentials injected as env vars.").requiredOption("--spec <file>", "Plugin spec JSON declaring form, command and env mapping").allowUnknownOption().action(async (plugin, args, options) => {
+    const spec = loadPluginSpec(resolve3(options.spec));
     if (spec.plugin !== plugin) {
       throw new PluginError(
         `The spec file "${options.spec}" stores its configuration under "${spec.plugin}", which does not match the plugin named on the command line ("${plugin}").`,
@@ -4319,10 +4577,14 @@ function buildProgram(output) {
       throw new ChildExitError(exitCode, spec.command);
     }
   });
-  program2.command("form <plugin>").description(
-    "Open the structured form a spec file declares and wait for the user to save. Without --spec this is the generic key/value editor, same as edit."
-  ).option("--spec <file>", "Plugin spec JSON declaring the structured form to render").action(async (plugin, options) => {
-    const spec = options.spec ? loadPluginSpec(resolve2(options.spec)) : void 0;
+  program2.command("show <plugin>", { hidden: true }).description("Print all top-level keys redacted.").option("--json", "Output pure JSON with redacted values").action(async (plugin, options) => {
+    await runGet(plugin, void 0, Boolean(options?.json), output);
+  });
+  program2.command("init [plugin]", { hidden: true }).description("Bootstrap a plugin config directory and open the HTML UI.").option("--spec <file>", "Plugin spec JSON declaring the structured form to render").action(async (plugin, options) => {
+    await runLaunchUI(plugin, options?.spec, output);
+  });
+  program2.command("form <plugin>", { hidden: true }).description("Open the structured form a spec file declares and wait for the user to save.").option("--spec <file>", "Plugin spec JSON declaring the structured form to render").action(async (plugin, options) => {
+    const spec = options.spec ? loadPluginSpec(resolve3(options.spec)) : void 0;
     if (spec && spec.plugin !== plugin) {
       throw new PluginError(
         `The spec file "${options.spec}" stores its configuration under "${spec.plugin}", which does not match the plugin named on the command line ("${plugin}").`,
@@ -4346,31 +4608,42 @@ function buildProgram(output) {
   }
   return program2;
 }
-function redactCachePath(message) {
-  let safe = message.replace(/\S*\.cache[/\\]\S*/g, "<redacted>");
-  const root = resolve2(cacheRoot());
-  safe = safe.replace(new RegExp(`${escapeRegExp(root)}\\S*`, "g"), "<redacted>");
-  return safe;
-}
-function escapeRegExp(text) {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
 async function main(argv, output = defaultOutput3) {
-  const program2 = buildProgram(output);
+  const jsonMode = argv.includes("--json");
+  let commanderErr = "";
+  const program2 = buildProgram(output, jsonMode, (s) => {
+    commanderErr += s;
+  });
   try {
     await program2.parseAsync(argv, { from: "user" });
     return 0;
   } catch (err) {
+    if (err instanceof ExitCodeError) {
+      return err.exitCode;
+    }
     if (err instanceof ChildExitError) {
       return err.exitCode;
     }
     if (err instanceof CommanderError) {
-      return typeof err.exitCode === "number" ? err.exitCode : 1;
+      const exitCode = typeof err.exitCode === "number" ? err.exitCode : 1;
+      if (exitCode === 0) return 0;
+      if (jsonMode) {
+        const msg = (commanderErr || err.message).replace(/^error:\s*/i, "").trim();
+        output.stdout(`${JSON.stringify({ ok: false, code: "INVALID_ARGS", error: redactCachePath(msg) })}
+`);
+      }
+      return exitCode;
     }
     const raw = String(err?.message ?? err);
     const safe = redactCachePath(raw);
-    output.stderr(`${safe}
+    const code = err instanceof PluginError ? err.code : "ERROR";
+    if (jsonMode) {
+      output.stdout(`${JSON.stringify({ ok: false, code, error: safe })}
 `);
+    } else {
+      output.stderr(`${safe}
+`);
+    }
     return 1;
   }
 }

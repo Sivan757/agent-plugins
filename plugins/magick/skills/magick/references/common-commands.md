@@ -130,22 +130,6 @@ magick base.jpg -gravity south -pointsize 42 -fill white -undercolor '#0008' \
   -annotate +0+40 'SKU 12345' output.jpg
 ```
 
-## Compose Prints Or Stickers Onto Mockups
-
-Simple overlay:
-
-```bash
-magick shirt.png \( print.png -resize 320x320 \) \
-  -geometry +340+420 -compose over -composite mockup.png
-```
-
-Line art on a light garment often looks more natural with multiply:
-
-```bash
-magick shirt.png \( print.png -resize 320x320 \) \
-  -geometry +340+420 -compose multiply -composite mockup.png
-```
-
 ## Montage, Contact Sheets, And Comparisons
 
 Contact sheet:

@@ -8,6 +8,7 @@ import {
   fingerprintOf,
   redact,
   redactStructure,
+  scrubSecrets,
 } from './redact.ts';
 
 test('redact masks middle of long values', () => {
@@ -161,4 +162,33 @@ test('fingerprintAll notices a single changed field', () => {
   const changed = ['EXAMPLEKEY0000000001', 'sk-bbbbbbbbbbbbbbbbbbbb'];
   assert.equal(fingerprintAll(base), fingerprintAll([...base]));
   assert.notEqual(fingerprintAll(base), fingerprintAll(changed));
+});
+
+test('scrubSecrets replaces all literal occurrences longest-first', () => {
+  const text = 'Auth failed for tok_12345678 and tok_1234 (again tok_12345678)';
+  const out = scrubSecrets(text, ['tok_1234', 'tok_12345678', 'tok_1234']);
+  assert.equal(out, 'Auth failed for [REDACTED] and [REDACTED] (again [REDACTED])');
+});
+
+test('scrubSecrets ignores only nullish and empty secrets', () => {
+  assert.equal(scrubSecrets('unchanged', [null, undefined, '']), 'unchanged');
+});
+
+test('scrubSecrets hides short, whitespace-only, and regex-special secrets literally', () => {
+  assert.equal(scrubSecrets('abc|ab|a', ['a', 'ab', 'abc']), '[REDACTED]|[REDACTED]|[REDACTED]');
+  assert.equal(scrubSecrets('x    y', ['    ']), 'x[REDACTED]y');
+  const secret = 'a+b$c.*?^{}()|[]\\';
+  assert.equal(scrubSecrets(`key=${secret}; again=${secret}`, [secret]), 'key=[REDACTED]; again=[REDACTED]');
+});
+
+test('scrubSecrets preserves redaction markers across overlapping secrets and repeated calls', () => {
+  const secrets = ['long_secret', 'R', 'ED', 'ACT'];
+  const out = scrubSecrets('long_secret|R|ED|ACT|[REDACTED]', secrets);
+  assert.equal(out, '[REDACTED]|[REDACTED]|[REDACTED]|[REDACTED]|[REDACTED]');
+  assert.equal(scrubSecrets(out, secrets), out);
+  assert.equal(scrubSecrets('[REDACTED]suffix', ['[REDACTED]suffix']), '[REDACTED]');
+});
+
+test('scrubSecrets returns empty text unchanged', () => {
+  assert.equal(scrubSecrets('', ['secret123']), '');
 });

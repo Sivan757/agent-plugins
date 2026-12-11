@@ -23,32 +23,28 @@ read — no build step stands between the two.
 
 ## What You Can Do
 
-- **Investigate production** — chase an error through Alibaba Cloud SLS logs by environment and service
 - **Query data** — run MySQL and PostgreSQL statements over saved connections, with schema discovery and parameterized values
 - **Process media** — compress, convert, resize, upscale, and cut out images, audio, and video
-- **Find prompts** — search, rate, and synthesize image-generation prompts from a local library
+- **Draft official documents** — build and verify GB/T 9704 Chinese official Word documents and official presentation decks
 - **Decide with a framework** — work an ambiguous problem through an authoritative model chosen for the domain
 - **Keep personal execution moving** — TickTick tasks and habits without opening another web UI
-- **Keep a codebase healthy** — review standards, pre-push checks, CI flake diagnosis, docs and notes hygiene, and prose passes
 - **Handle credentials** — read configuration redacted, and edit it through a local browser form instead of pasting secrets into chat
 
 ## Example Workflows
 
 These are the kinds of jobs this collection is built for:
 
-- "Check recent payment failures in production logs"
 - "Show me the schema for the orders table in Postgres"
 - "Compress this 4K clip to 1080p and verify it plays"
 - "Remove the background from these product photos"
+- "Draft a GB/T 9704 compliant official notice in Word"
 - "Create a TickTick task for today's release checklist"
-- "Fold these repeated shell steps into a reusable skill"
 
 ## Requirements
 
 - **Claude Code**, installed through the [official docs](https://docs.anthropic.com/en/docs/claude-code/setup)
-- **Node.js 22 or newer**, for the plugins that bundle a CLI. They run as
-  `node ${CLAUDE_PLUGIN_ROOT}/dist/<plugin>.mjs`; `prompt-forge` uses the built-in
-  `node:sqlite`, which is where the floor comes from
+- **Node.js 22 or newer**, for the plugins that bundle a CLI (which run as
+  `node ${CLAUDE_PLUGIN_ROOT}/dist/<plugin>.mjs`)
 
 Plugins that only carry skills need nothing beyond Claude Code.
 
@@ -76,17 +72,11 @@ Plugins that only carry skills need nothing beyond Claude Code.
 
 ## The Collection
 
-### Observe systems
-
-| Plugin | What it does |
-| --- | --- |
-| [aliyunlog](plugins/aliyunlog) | Query Alibaba Cloud SLS logs, with environment and service-based lookup |
-
 ### Query data
 
 | Plugin | What it does |
 | --- | --- |
-| [database](plugins/database) | Run MySQL and PostgreSQL statements over saved connections — each connection carries its engine — with database and schema discovery, column listing, table profiling, and a guard on write statements |
+| [database](plugins/database) | Run MySQL and PostgreSQL statements over saved connections — each connection carries its engine — with database and schema discovery, column listing, table inspection, and a guard on write statements |
 
 ### Process media
 
@@ -95,11 +85,11 @@ Plugins that only carry skills need nothing beyond Claude Code.
 | [ffmpeg](plugins/ffmpeg) | Build and verify FFmpeg and ffprobe commands for video, audio, and images |
 | [magick](plugins/magick) | Build ImageMagick workflows — conversion, resizing, mockups, compositing — and run Real-ESRGAN upscaling and withoutbg background removal as verified steps in the same pipeline |
 
-### Manage prompts
+### Author official documents
 
 | Plugin | What it does |
 | --- | --- |
-| [prompt-forge](plugins/prompt-forge) | Search, classify, rate, and synthesize image-generation prompts from a local library of 25k+ examples |
+| [cn-official-document](plugins/cn-official-document) | Generate and verify GB/T 9704 compliant Chinese official Word documents and presentation decks |
 
 ### Get advice
 
@@ -111,14 +101,7 @@ Plugins that only carry skills need nothing beyond Claude Code.
 
 | Plugin | What it does |
 | --- | --- |
-| [ticktick](plugins/ticktick) | Manage TickTick tasks, projects, tags, habits, kanban columns, and focus sessions |
-
-### Work on DeepSeek Harness
-
-| Plugin | What it does |
-| --- | --- |
-| [dsh-workflow](plugins/dsh-workflow) | Review standards, pre-push checks, CI flake diagnosis, docs lifecycle, Agent Notes hygiene, prose and simplification passes, stacked PRs, and browser GIF demos |
-| [dsh-plugin-creator](plugins/dsh-plugin-creator) | Author, package, install, and debug DeepSeek Harness plugins in a separate repository |
+| [ticktick](plugins/ticktick) | Manage TickTick tasks, projects, tags, habits, kanban columns, and focus sessions through the official dida CLI |
 
 ### Manage credentials
 
@@ -157,9 +140,13 @@ for you. If it does not, ask it to open the plugin's own form (`config --ui`).
 Configuration lives in `~/.cache/agent-plugins/<plugin>/config.json` and never
 inside your project.
 
-**A bundled CLI fails with a module error.** `aliyunlog`, `config-center`,
-`database`, `prompt-forge`, and `ticktick` run as Node programs and need
-Node.js 22 or newer. The skills-only plugins do not.
+**A bundled CLI fails with a module error.** `config-center` and `database` run as
+Node programs and need Node.js 22 or newer. The skills-only plugins do not.
+
+**`ticktick` says `dida` is not found.** That plugin drives the official
+[`@suibiji/dida-cli`](https://www.npmjs.com/package/@suibiji/dida-cli) instead of
+bundling a CLI of its own. Install it once with
+`npm install -g @suibiji/dida-cli`, then run `dida auth login` to sign in.
 
 **A plugin is missing from a running session.** Check what is installed and
 enabled with `/plugin`; a plugin installed mid-session needs a restart.

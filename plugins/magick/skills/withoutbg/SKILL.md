@@ -1,125 +1,49 @@
 ---
 name: withoutbg
-description: Run and verify withoutbg AI background-removal workflows for local or API-based image cutouts. Use when the user needs to remove image backgrounds, create transparent PNG or WebP assets, batch-process product photos, people, apparel, stickers, ecommerce images, social images, or compare cutout quality; also use for alpha-channel validation, checkerboard previews, mask-style QA, and complex foreground/background workflow decomposition.
+description: >-
+  Run and verify withoutbg AI background removal (local open-source or Pro API)
+  for transparent PNG/WebP cutouts of photos, products, people, and apparel,
+  with alpha and visual QA.
 ---
 
 # withoutbg
 
-Use this skill to build practical `withoutbg` workflows for AI background removal. Prefer transparent PNG output unless the user explicitly asks to flatten the result. For commercial or batch work, treat the task as a reproducible image pipeline: inspect inputs, normalize them, run background removal, verify alpha, generate previews, and record the exact command/model path.
-
-Primary references:
-
-- withoutbg GitHub: https://github.com/withoutbg/withoutbg
-- withoutbg model files: https://huggingface.co/withoutbg/focus
-- Pillow image modes: https://pillow.readthedocs.io/en/stable/handbook/concepts.html#modes
+Use `withoutbg` for semantic foreground extraction. Prefer transparent PNG output unless the user explicitly asks to flatten onto a background.
 
 ## Route By Task
 
-Load only the reference needed for the current task:
-
-- Common commands: see [references/common-commands.md](references/common-commands.md) for installation, single image runs, batch runs, API mode, Python API usage, model-cache handling, alpha verification, checkerboard previews, and troubleshooting.
-- Complex workflows: see [references/complex-workflows.md](references/complex-workflows.md) for ecommerce/product pipelines, local-vs-API decisions, quality evaluation, post-processing, comparison tests, and structured task decomposition.
+- **Common commands**: [references/common-commands.md](references/common-commands.md) — install, input normalization, single/batch CLI, Python API, `HF_HUB_DISABLE_XET=1` / local ONNX paths, API mode.
+- **Complex workflows**: [references/complex-workflows.md](references/complex-workflows.md) — local vs. API strategy, ecommerce/apparel/sticker flows, internal-alpha heatmaps, comparisons.
 
 ## Standard Workflow
 
-1. Inspect the inputs before running a model:
+1. **Probe & normalize inputs**: CLI accepts `.jpg`, `.jpeg`, `.png`, `.bmp`, `.tiff`, `.webp`; convert AVIF/HEIC/EXIF-rotated files to sRGB PNG with `magick` first:
 
-```bash
-magick identify -format 'format=%m size=%wx%h channels=%[channels] colorspace=%[colorspace]\n' input.png
-```
+   ```bash
+   magick input.avif -auto-orient -colorspace sRGB -alpha off normalized.png
+   ```
 
-2. Normalize awkward sources when needed. Download remote URLs first, then convert AVIF/HEIC/WebP/TIFF to a predictable local PNG or high-quality JPEG input.
+2. **Run background removal** (use `--batch` or Python API for folders so ONNX weights load once):
 
-3. Run `withoutbg` with PNG output when transparency is required:
+   ```bash
+   withoutbg input.jpg --output output.png --format png --verbose
+   ```
 
-```bash
-withoutbg input.jpg --output output.png --format png --verbose
-```
+3. **Verify real transparency & visual QA**: check both `channels=srgba` and `alpha_min=0`, then preview on checkerboard and white (see [alpha QA loop](../magick/references/complex-workflows.md#alpha-and-composition-preview-loop)):
 
-4. Verify the result has a real alpha channel:
+   ```bash
+   magick identify -format 'format=%m size=%wx%h channels=%[channels]\n' output.png
+   magick output.png -alpha extract -format 'alpha_min=%[fx:minima] alpha_max=%[fx:maxima]\n' info:
+   ```
 
-```bash
-magick identify -format 'format=%m size=%wx%h channels=%[channels]\n' output.png
-magick output.png -alpha extract -format 'alpha_min=%[fx:minima] alpha_max=%[fx:maxima]\n' info:
-```
+## withoutbg Gotchas
 
-`channels=srgba` and `alpha_min=0` indicate transparent pixels exist. If alpha is required, do not accept JPG output; JPEG cannot preserve transparency.
+- **JPG output destroys alpha**: `--format jpg` flattens transparency onto white; always pass `--format png` (or `webp`) when cutouts need alpha.
+- **`srgba` does not prove transparency**: an opaque image can still carry an alpha channel (`alpha_min=1`); confirm `alpha_min=0` and visually spot-check halos/edges.
+- **Hugging Face download hangs**: local mode pulls weights on first run; if it stalls, retry with `HF_HUB_DISABLE_XET=1`, set `HF_HOME`, or pass pre-downloaded `WITHOUTBG_*_MODEL_PATH` env vars.
+- **API mode**: use `--use-api` with `WITHOUTBG_API_KEY` only when the user explicitly requests Pro quality or supplies credentials (never inline `--api-key`).
 
-5. Generate visual previews for QA:
+## Boundaries
 
-```bash
-read w h < <(magick identify -format '%w %h' output.png)
-magick -size ${w}x${h} pattern:checkerboard output.png -compose over -composite output-checker.png
-magick output.png -background white -alpha remove -alpha off output-white.jpg
-```
-
-## Complex Background-Removal Workflow
-
-For ecommerce, apparel, social, or batch cutout requests, do not start by asking "what is the one command?" Start with a structured decomposition, then turn it into a verifiable image pipeline.
-
-Use this reasoning frame:
-
-1. Define the output: transparent or flattened, PNG/WebP/JPEG, canvas size, crop policy, padding, shadow policy, color profile, naming scheme, and delivery folder.
-2. Inventory inputs: file paths or URLs, dimensions, formats, EXIF orientation, existing alpha, foreground classes, edge difficulty, text/logos, shadows, and whether the source is a mockup or a product photo.
-3. Choose processing mode: local open-source model for privacy/free batch work; API mode only when the user provides credentials or explicitly wants Pro quality.
-4. Normalize inputs: convert unsupported or fragile formats to local sRGB PNG/JPEG, preserve originals, and avoid in-place overwrites.
-5. Run the model: initialize the model once for batch Python workflows; use CLI for simple one-off jobs.
-6. Post-process only after inspecting the alpha: trim, pad, resize, defringe, flatten, or compose with backgrounds using ImageMagick when the output spec requires it.
-7. Verify outputs: check dimensions, alpha min/max, file sizes, visual previews on checker/white/dark backgrounds, and spot-check hard cases.
-8. Package results: provide output paths, comparison previews, logs, and a clear note about model/API mode and any failed or questionable files.
-
-Example MECE issue tree for a product cutout batch:
-
-```text
-1. Deliverable
-   - transparent PNGs
-   - 2000x2000 canvas with 8% padding
-   - keep natural product shadow only if it survives cleanly
-
-2. Inputs
-   - local folder plus remote product URLs
-   - mixed PNG/JPEG/AVIF
-   - product photos, apparel mockups, and sticker-style graphics
-
-3. Model run
-   - local withoutbg open-source model
-   - shared cache/model path
-   - batch processing with one model instance
-
-4. Post-process
-   - trim transparent border
-   - center on output canvas
-   - create checkerboard QA preview
-
-5. Validation
-   - confirm RGBA/srgba
-   - confirm alpha has both 0 and nonzero values
-   - review hard cases manually
-```
-
-## Boundary Rules
-
-Use `withoutbg` when:
-
-- The task is semantic background removal for photos, products, people, apparel, stickers, or mixed ecommerce images.
-- The output needs an alpha channel and model-based foreground separation.
-- The workflow benefits from local processing or from withoutBG Pro when the user explicitly supplies API credentials.
-
-Use ImageMagick around `withoutbg` when:
-
-- The task needs deterministic conversion, alpha checks, trimming, padding, resizing, checkerboard previews, flattening, or contact sheets.
-- The input is AVIF/HEIC/TIFF or a remote URL that should be normalized before model inference.
-
-Consider another model or manual editing when:
-
-- The foreground has severe transparency, glass, smoke, hair, very low contrast, or text/ink strokes that the model damages.
-- The user needs precise human art direction, layer-aware PSD edits, vector reconstruction, or a guaranteed commercial mask.
-- The result is for final production and automated QA shows lost foreground detail or unwanted semi-transparency.
-
-## Safety Notes
-
-- Do not overwrite originals. Write to a new output directory.
-- Keep secrets out of commands, logs, and saved files. Prefer `WITHOUTBG_API_KEY` for API mode.
-- Use PNG for transparency-sensitive work. JPG output from the CLI flattens alpha onto a white background.
-- For batch work, reuse a single model object or a single CLI batch invocation; loading the local models once is much faster than per-image invocations.
-- If Hugging Face downloads fail, retry with `HF_HUB_DISABLE_XET=1`, set `HF_HOME` to a task-local cache, or download the ONNX model files once and pass paths through environment variables.
+- Use **`withoutbg`** for photos, products, people, and apparel.
+- Switch to **`magick`** chroma-key/thresholding for flat-key POD/sticker graphics, distressed ink, or white-on-white art where semantic removal erodes foreground detail; hand off glass, smoke, or damaged fine hair to manual/alternate review.

@@ -1,7 +1,9 @@
 import mysql from 'mysql2/promise';
+import { scrubSecrets } from '@agent-plugins/config-center';
 
 import {
   asEngineError,
+  extractTableFromSql,
   resolveContainer,
   type Capability,
   type ColumnInfo,
@@ -29,7 +31,7 @@ const SYSTEM_DATABASES_SQL = `'information_schema','mysql','performance_schema',
 function quoteIdentifier(name: string): string {
   return name
     .split('.')
-    .map((part) => `\`${part}\``)
+    .map((part) => `\`${part.replace(/`/g, '``')}\``)
     .join('.');
 }
 
@@ -91,14 +93,19 @@ export const mysqlDriver: Driver = {
     return 'SELECT 1';
   },
 
-  describeError(err: unknown, context: { connection: string; sql?: string }): string[] {
-    const { message, code } = asEngineError(err);
+  describeError(
+    err: unknown,
+    context: { connection: string; sql?: string; secrets?: Array<string | undefined | null> },
+  ): string[] {
+    const { message: rawMessage, code } = asEngineError(err);
+    const message = scrubSecrets(rawMessage, context.secrets ?? []);
     const lines = [`Error: ${message}`];
     if (code) lines.push(`Code: ${code}`);
 
     if (code === 'ER_NO_SUCH_TABLE') {
       const match = message.match(/Table '([^']+)'/);
-      const badTable = match ? match[1].split('.').pop() : '<table>';
+      const badTable =
+        (match ? match[1].split('.').pop() : extractTableFromSql(context.sql)?.split('.').pop()) || '<table>';
       lines.push('');
       lines.push('Hint: The table may exist in a different database. Find it with:');
       lines.push(`  database find-table ${context.connection} ${badTable}`);
@@ -107,10 +114,14 @@ export const mysqlDriver: Driver = {
 
     if (code === 'ER_BAD_FIELD_ERROR') {
       const match = message.match(/Unknown column '([^']+)'/);
+      const tableHint = extractTableFromSql(context.sql) || '<table>';
       lines.push('');
       lines.push('Hint: Check column names with:');
-      lines.push(`  database columns ${context.connection} <table>`);
-      if (match) lines.push(`  database search-columns ${context.connection} %${match[1]}%`);
+      lines.push(`  database columns ${context.connection} ${tableHint}`);
+      if (match) {
+        const col = match[1].split('.').pop() || match[1];
+        lines.push(`  database search-columns ${context.connection} %${col}%`);
+      }
     }
 
     return lines;
@@ -156,12 +167,22 @@ export const mysqlDriver: Driver = {
     }));
   },
 
-  async searchColumns(session: Session, pattern: string): Promise<ColumnLocation[]> {
-    const sql = `SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE
-      FROM information_schema.COLUMNS
-      WHERE COLUMN_NAME LIKE ? AND TABLE_SCHEMA NOT IN (${SYSTEM_DATABASES_SQL})
-      ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION`;
-    const result = await session.query(sql, [pattern]);
+  async searchColumns(
+    session: Session,
+    pattern: string,
+    options?: { container?: string },
+  ): Promise<ColumnLocation[]> {
+    const sql = options?.container
+      ? `SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE
+         FROM information_schema.COLUMNS
+         WHERE TABLE_SCHEMA = ? AND COLUMN_NAME LIKE ?
+         ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION`
+      : `SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE
+         FROM information_schema.COLUMNS
+         WHERE COLUMN_NAME LIKE ? AND TABLE_SCHEMA NOT IN (${SYSTEM_DATABASES_SQL})
+         ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION`;
+    const params = options?.container ? [options.container, pattern] : [pattern];
+    const result = await session.query(sql, params);
     if (result.kind !== 'rows') return [];
     return result.rows.map((row) => ({
       container: String(row['TABLE_SCHEMA']),
@@ -231,7 +252,7 @@ export const mysqlDriver: Driver = {
     const estimatedRows = tableInfo.rows[0]['TABLE_ROWS'];
     const dateColumnsResult = await session.query(
       `SELECT COLUMN_NAME FROM information_schema.COLUMNS
-       WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND DATA_TYPE IN ('datetime', 'timestamp')
+       WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND DATA_TYPE IN ('date', 'datetime', 'timestamp')
        ORDER BY ORDINAL_POSITION`,
       [container, table],
     );
@@ -243,18 +264,18 @@ export const mysqlDriver: Driver = {
     let dateRanges: TableProfile['dateRanges'] = [];
     if (dateColumns.length > 0) {
       // One round trip for every date column rather than one per column.
-      const selects = dateColumns.map((column) => {
-        const escaped = `\`${column}\``;
-        return `MIN(${escaped}) AS \`${column}_min\`, MAX(${escaped}) AS \`${column}_max\``;
+      const selects = dateColumns.map((column, idx) => {
+        const escaped = quoteIdentifier(column);
+        return `MIN(${escaped}) AS c${idx}_min, MAX(${escaped}) AS c${idx}_max`;
       });
       const ranges = await session.query(
-        `SELECT ${selects.join(', ')} FROM ${quoteIdentifier(`${container}.${table}`)}`,
+        `SELECT ${selects.join(', ')} FROM ${quoteIdentifier(container)}.${quoteIdentifier(table)}`,
       );
       const row = ranges.kind === 'rows' ? ranges.rows[0] : undefined;
-      dateRanges = dateColumns.map((column) => ({
+      dateRanges = dateColumns.map((column, idx) => ({
         column,
-        min: row?.[`${column}_min`],
-        max: row?.[`${column}_max`],
+        min: row?.[`c${idx}_min`],
+        max: row?.[`c${idx}_max`],
       }));
     }
 

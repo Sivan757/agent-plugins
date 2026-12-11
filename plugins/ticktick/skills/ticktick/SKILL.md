@@ -1,286 +1,94 @@
 ---
 name: ticktick
 description: >-
-  This skill should be used when the user asks to "create a task", "add a
-  todo", "list my tasks", "show today's tasks", "check my todos", "complete a
-  task", "search tasks", "overdue tasks", "quick add", "batch create tasks",
-  "create subtask", "checklist items", "manage projects", "manage tags",
-  "kanban columns", "track habits", "check in habit", "focus heatmap",
-  "productivity stats", "plan my day", "what did I complete", or mentions
-  TickTick, Dida365, todo lists, task management, habit tracking, Pomodoro, or
-  productivity tracking.
+  Manage TickTick (Dida365 / 滴答清单) tasks, projects, tags, habits, focus
+  records, and countdowns via the official `dida` CLI. Use for viewing due or
+  overdue tasks, creating/updating/completing tasks, tracking habits, or
+  querying focus logs.
 ---
 
-# TickTick Task Management
+# TickTick (`dida` CLI)
 
-Full programmatic control of a TickTick (Dida365) account through the bundled CLI.
+Operate a TickTick (Dida365) account through `dida` (`@suibiji/dida-cli`, official DIDA Open API). This plugin ships instructions only.
 
-## CLI Usage
-
-All commands follow the pattern:
+## Setup & Auth
 
 ```bash
-node ${CLAUDE_PLUGIN_ROOT}/dist/ticktick.mjs <resource> <action> [args] [--options]
+npm install -g @suibiji/dida-cli     # requires Node.js >= 20
+dida auth status                     # prints 已登录 / 未登录 — always exits 0
+dida auth login                      # run as a BACKGROUND task (callback on :8766, 3m timeout)
 ```
 
-All output is JSON. Parse it to present results to the user.
+- **Read `auth status` text**, not its exit code (exits `0` even when `未登录`).
+- **Never run `dida auth token <token>`** — it leaks credentials into argv, process list, and shell history.
+- **Never quote 401/403 stderr bodies**: `DIDA API 错误 401` echoes the live access token in plaintext on stderr; report only the status and ask the user to re-run `dida auth login`.
 
-**IMPORTANT**: In all examples below, `ticktick` is shorthand for `node ${CLAUDE_PLUGIN_ROOT}/dist/ticktick.mjs`. Always use the full path when executing commands.
+## Core Workflow & Golden Paths
 
-## Tasks
-
-### List tasks
-```bash
-# All active tasks
-ticktick tasks list
-
-# Today's tasks
-ticktick tasks list --today
-
-# Overdue tasks
-ticktick tasks list --overdue
-
-# Group by project
-ticktick tasks list --today --group-by-project
-
-# Filter by project, tag, or priority
-ticktick tasks list --project <projectId>
-ticktick tasks list --tag <tagName>
-ticktick tasks list --priority high
-
-# Completed tasks (last N days)
-ticktick tasks list --completed --days 7 --limit 100
-```
-
-### Get a single task
-```bash
-ticktick tasks get <taskId> <projectId>
-```
-
-### Create a task
-```bash
-ticktick tasks create "Buy groceries" --project <projectId> --priority high --due 2025-03-15 --tags shopping,errands --content "Get milk and eggs" --all-day --parent <parentTaskId>
-```
-If `--project` is omitted, the task goes to the inbox. Use `--parent` to create as a subtask (auto-links via set-parent).
-
-### Quick add (natural language)
-```bash
-ticktick tasks quick-add "Buy milk tomorrow at 3pm"
-```
-
-### Update a task
-```bash
-ticktick tasks update <taskId> <projectId> --title "New title" --priority medium --due 2025-04-01 --tags work,urgent --content "Updated notes" --column <columnId>
-```
-
-### Complete / Delete / Move
-```bash
-ticktick tasks complete <taskId> <projectId>
-ticktick tasks delete <taskId> <projectId>
-ticktick tasks move <taskId> <fromProjectId> <toProjectId>
-```
-
-### Search
-```bash
-ticktick tasks search "groceries"
-```
-
-### Batch create (JSON array via --json or stdin)
-```bash
-ticktick tasks batch-create --json '[{"title":"Task 1","priority":"high"},{"title":"Task 2","dueDate":"2025-04-01"}]'
-```
-
-### Batch complete
-```bash
-ticktick tasks batch-complete --json '[["taskId1","projectId1"],["taskId2","projectId2"]]'
-```
-
-### Batch delete
-```bash
-ticktick tasks batch-delete --json '[["taskId1","projectId1"],["taskId2","projectId2"]]'
-```
-
-### Subtasks
-
-Subtasks are full task objects linked to a parent via `parentId`/`childIds`. Each subtask has its own priority, due date, tags.
+Add `--json` whenever filtering, counting, or chaining IDs (returns raw camelCase API objects). Resolve IDs from the account first — never invent IDs:
 
 ```bash
-# View subtasks of a parent
-ticktick tasks subtasks <parentTaskId>
-
-# Make existing task a subtask
-ticktick tasks set-parent <taskId> <projectId> <parentId>
-
-# Detach subtask
-ticktick tasks unset-parent <taskId> <projectId> <oldParentId>
+dida preference get --json                    # account time zone (needed for date windows)
+dida project list --json                      # all lists (omits inbox)
+dida project data <projectId> --json          # open tasks + kanban columns for one list
 ```
 
-To create a subtask in one step, use `--parent` on create.
+Only `task filter`, `task search`, `task completed`, and `task complete-batch` (falls back to inbox) work without a project ID. Inbox tasks returned by `task filter` carry a `projectId` shaped like `inbox<digits>` — keep it verbatim for later commands.
 
-### Checklists
-
-Checklist items are lightweight inline entries in a task's `items` array. A task with checklist items has `kind: "CHECKLIST"`.
+### Tasks
 
 ```bash
-ticktick tasks checklist <taskId>
-ticktick tasks checklist-add <taskId> <title>
-ticktick tasks checklist-check <taskId> <itemId>
-ticktick tasks checklist-uncheck <taskId> <itemId>
-ticktick tasks checklist-remove <taskId> <itemId>
-ticktick tasks checklist-rename <taskId> <itemId> <newTitle>
+# Due today / overdue (build window in ACCOUNT's zone from `preference get`)
+dida task filter --status 0 \
+  --start-date "2026-03-10T00:00:00+0800" --end-date "2026-03-10T23:59:59+0800" --json
+dida task filter --status 0 --end-date "2026-03-10T23:59:59+0800" --json
+
+# Create (--title and --project are both required; no inbox default)
+dida task create --title "Buy groceries" --project <projectId> --priority 3 \
+  --due-date "2026-03-15T09:00:00+0800" --tags shopping,errands --content "Milk and eggs"
+
+# Update (positional <taskId> AND --id AND --project are all required; clear via null)
+dida task update <taskId> --id <taskId> --project <projectId> --title "New title" --due-date null
+
+# Complete, batch-complete (max 50), move, delete
+dida task complete <projectId> <taskId>       # projectId comes FIRST
+dida task complete-batch --project <projectId> --tasks id1,id2,id3
+dida task move --from <srcProjectId> --to <dstProjectId> --task <taskId>
+dida task delete <projectId> <taskId>         # projectId FIRST; confirm via filter/project data
+
+# Completed history (per-list avoids the 200-row cap)
+dida task completed --projects <projectId> \
+  --start-date "2026-03-01T00:00:00+0800" --end-date "2026-03-09T23:59:59+0800" --json
 ```
 
-## Projects
+### Habits & Focus
 
 ```bash
-ticktick projects list
-ticktick projects get <projectId>
-ticktick projects create "Work" --color "#FF6347" --view kanban --kind TASK --folder <folderId>
-ticktick projects update <projectId> --name "Renamed" --color "#00FF00"
-ticktick projects delete <projectId>
+dida habit list --json
+dida habit checkin <habitId> --stamp 20260315 --value 1
+dida habit checkins --habits <habitId> --from 20260301 --to 20260331 --json
+dida focus list --type pomodoro --from "2026-04-01T00:00:00+0800" --to "2026-04-07T23:59:59+0800" --json
 ```
 
-## Folders
+## Critical CLI Traps
 
-```bash
-ticktick folders list
-ticktick folders create "Personal"
-ticktick folders rename <folderId> "New Name"
-ticktick folders delete <folderId>
-```
+- **UTC vs instant windows**: `dueDate` returns `+0000`; build `--start-date`/`--end-date` in the zone from `preference get --json`.
+- **Silent 200-row cap**: `task filter` & account-wide `task completed` stop at 200 rows; enumerate per list (`project data` / `--projects`).
+- **Unreliable commands**: `task search` misses live tasks (use `task filter --status 0 --json`); `task get` still shows deleted tasks.
+- **Flag quirks**: `complete`/`delete` take `<projectId> <taskId>`; `update` needs `<taskId> --id --project`; use `--status=-1,0` and `YYYY-MM-DDTHH:mm:ss+ZZZZ`.
+- Details & other traps: [references/troubleshooting.md](references/troubleshooting.md).
 
-## Tags
+## Conventions
 
-```bash
-ticktick tags list
-ticktick tags create "work" --color "#FF0000" --parent <parentName>
-ticktick tags update "work" --color "#00FF00"
-ticktick tags rename "old-name" "new-name"
-ticktick tags merge "source-tag" "target-tag"
-ticktick tags delete "work"
-```
+| Concept | Values |
+| --- | --- |
+| Priority | `0` none, `1` low, `3` medium, `5` high |
+| Task status | `-1` abandoned, `0` open, `2` completed |
+| Kind | Task: `TEXT`, `NOTE`, `CHECKLIST` · Project: `TASK`, `NOTE` |
+| Repeat / Tags | `RRULE:` or `ERULE:` (never both); tags are comma-separated names (no tag id) |
 
-## Kanban Columns
+## References
 
-```bash
-ticktick columns list <projectId>
-ticktick columns create <projectId> "In Progress" --order 100
-ticktick columns update <columnId> <projectId> --name "Done" --order 200
-ticktick columns delete <columnId> <projectId>
-```
-
-## Habits
-
-```bash
-ticktick habits list
-ticktick habits list --active
-ticktick habits list --archived
-ticktick habits get <habitId>
-ticktick habits create "Morning Run" --type boolean --color "#97E38B"
-ticktick habits create "Water Intake" --type real --goal 8 --step 1 --unit glasses
-ticktick habits checkin <habitId> --value 1.0 --date 20250315
-ticktick habits checkin-all
-ticktick habits history <habitId1> <habitId2> --after 20250301
-ticktick habits archive <habitId>
-ticktick habits delete <habitId>
-```
-
-## User & Statistics
-
-```bash
-ticktick user profile
-ticktick user status
-ticktick user stats
-```
-
-## Focus / Pomodoro
-
-```bash
-ticktick focus heatmap --days 30
-ticktick focus by-tag --days 30
-```
-
-## Sync (Full Account State)
-
-```bash
-ticktick sync
-```
-
-Returns all tasks, projects, tags, columns, etc. in a single call.
-
-## Setup Device Info
-
-When V2 auth fails with `username_password_not_match`, the user needs to provide their browser's X-Device header. Guide them:
-
-1. Open the TickTick/Dida365 web version in browser
-2. Open DevTools → Network tab
-3. Find any request to `api.ticktick.com` or `api.dida365.com`
-4. Copy the full `X-Device` request header value (a JSON string)
-5. Paste it to you — you will parse and save it automatically
-
-```bash
-# Parse X-Device JSON and save device_id + full header to config
-node ${CLAUDE_PLUGIN_ROOT}/dist/ticktick.mjs setup x-device '{"platform":"web","os":"...","device":"...","version":8023,"id":"...","channel":"website"}'
-```
-
-The command extracts the `id` field as `TICKTICK_DEVICE_ID` and stores the full JSON as `TICKTICK_X_DEVICE` in the config file.
-
-## Auth (OAuth2 Token)
-
-```bash
-ticktick auth
-```
-
-Opens the browser for OAuth2 authorization. Required when `TICKTICK_ACCESS_TOKEN` is missing or expired.
-
-## Important Details
-
-### Priority Values
-| Label  | Value | CLI flag          |
-|--------|-------|-------------------|
-| none   | 0     | `--priority none`   |
-| low    | 1     | `--priority low`    |
-| medium | 3     | `--priority medium` |
-| high   | 5     | `--priority high`   |
-
-### Task Status
-| Status    | Meaning   |
-|-----------|-----------|
-| active    | In progress |
-| completed | Done        |
-| abandoned | Abandoned   |
-
-### Host Configuration
-The CLI reads credentials from a global config file at `~/.cache/agent-plugins/ticktick/config.json`. **NEVER read, open, `cat`, or `Read` that file directly** - use the `auth`, `config`, `setup x-device`, and `whoami` subcommands instead. When config is missing, a browser setup form opens automatically; `config --ui` opens it pre-filled, and `config` prints the account with secrets masked. Note that `ticktick setup` is *not* the config form - it sets the X-Device header.
-
-
-**Opening the form is your job, not the user's.** When the user wants to set up,
-change, or look at the configuration, run `config --ui` yourself as a background
-task — do not print the command and wait for them to type it. The form is served
-by that process, so it stays alive until the user saves or the session times out;
-continue with other work and read the configuration back afterwards.
-
-The four cases where you open it yourself: first-time setup, a change to what is
-stored, showing the user what is stored, and a command that cannot continue until
-the account is fixed — in the last case the CLI opens the form on its own and
-reloads after a save.
-
-
-### API Architecture
-- **V1 (OAuth2)**: projects, task get/create/complete/delete — uses Bearer token
-- **V2 (Session)**: sync, task list/update/batch, habits, folders, tags, columns, user, focus — uses username/password auth
-
-### Tips
-- All output is JSON — parse it for presenting results
-- For batch operations, use batch commands instead of looping
-- When listing tasks, output includes: id, projectId, title, priority, status, dueDate, tags, parentId
-- Use `sync` for comprehensive overviews — returns everything in one call
-- Group by project (`--group-by-project`) for organized task views
-
-## Reference Files
-
-For detailed data model field definitions, see: `references/models.md`
-
-For complete troubleshooting guide, see: `references/troubleshooting.md`
-
-For understanding the underlying API capabilities (the CLI wraps these methods), see: `references/api-reference.md`
+- [references/commands.md](references/commands.md) — full command surface, non-obvious flags, and JSON-less commands.
+- [references/models.md](references/models.md) — non-obvious `--json` payload shapes, enums, and trigger syntax.
+- [references/troubleshooting.md](references/troubleshooting.md) — verbatim Chinese error text, trap evidence, and API limits.

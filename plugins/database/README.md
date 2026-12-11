@@ -1,83 +1,53 @@
 # Database
 
-Query MySQL and PostgreSQL through one CLI. Every connection carries the engine
-it speaks, so a single config reaches both and a mixed set of connections is
-normal. The database is optional on a connection: describe a server once and
-choose the database per command instead of repeating it.
+Query and inspect MySQL and PostgreSQL through one CLI. Each stored connection carries its `type` (`mysql` or `postgresql`), and `database` is optional so one server connection can target any database per command.
 
 ## Setup
 
-Open the browser configuration form and add a connection per server:
+Open the browser configuration form to add or edit connections:
 
 ```bash
-node plugins/database/dist/database.mjs setup
+node plugins/database/dist/database.mjs config --ui
 ```
 
-The form takes an engine type, host, port, user, password, database and SSL flag
-per connection. Credentials are written to
-`~/.cache/agent-plugins/database/config.json` without passing through the agent.
-Reads of stored configuration are masked.
+Credentials are stored in `~/.cache/agent-plugins/database/config.json` (0600). Agent-facing config reads are masked, and upstream error messages are scrubbed of stored passwords.
 
 ## Usage
 
 ```bash
 DB="node plugins/database/dist/database.mjs"
 
-# List connections and which engine each one uses
-$DB list
+# Connections
+$DB list [--json]
+$DB test [name] [--database <db>] [--json]
+$DB copy-connection <source> <target> --database <db>
 
-# Test every connection (or just one)
-$DB test
-$DB test orders
+# Discovery & inspection (both MySQL and PostgreSQL)
+$DB databases <conn> [--json]
+$DB schemas <conn> [--json]                  # PostgreSQL only
+$DB find-table <conn> <table|%pat%> [--database <db>] [--json]
+$DB search-columns <conn> <%pat%> [--database <db>] [--json]
+$DB columns <conn> [namespace] <table> [--database <db>] [--json]
+$DB relationships <conn> <table> [--database <db>] [--json]
+$DB profile <conn> <table> [--database <db>] [--json]
+$DB inspect-table <conn> <table> [--database <db>] [--json]
 
-# Query — the engine comes from the connection
-$DB query orders "SELECT id, status FROM orders LIMIT 5"
-$DB query reporting "SELECT id, status FROM public.orders LIMIT 5" --format=table
-
-# Columns, with types and nullability
-$DB columns orders users
-$DB columns reporting public users
-
-# Discovery
-$DB find-table orders "%order%"
-$DB databases orders
-$DB schemas reporting
-
-# A connection may describe only a server; --database picks the database
-$DB databases reporting
-$DB query reporting "SELECT current_database()" --database analytics
-$DB query orders "SELECT id FROM analytics.users LIMIT 5"
-
-# Reuse host/user/password under a new name, changing only the database
-$DB copy-connection orders orders_archive --database orders_archive
-
-# Writes are refused until the user confirms; the flag is the enforcement point
-$DB --user-confirmed query orders "UPDATE users SET status = 'active' WHERE id = 1"
-```
-
-MySQL-only discovery, for multi-table analysis:
-
-```bash
-$DB search-columns orders "%price%"
-$DB relationships orders orders
-$DB profile orders orders
+# Queries (default output: compact tab-delimited, limit 20)
+$DB query <conn> "SELECT id, status FROM orders"
+$DB query <conn> --file query.sql --format=table
+cat query.sql | $DB query <conn> - --json
+$DB --user-confirmed query <conn> "UPDATE orders SET status = ? WHERE id = ?" --params='["done",1]'
 ```
 
 ## Features
 
-- One config, many engines: `type` per connection, mixed freely
-- Optional database per connection — describe a server, choose the database per command
-- Named multi-connection support
-- Query output as csv (default), table, json or compact
-- Parameterized statements
-- Column listing with types and nullability on both engines
-- Table location search across databases (MySQL) or schemas (PostgreSQL)
-- Database and schema discovery
-- Foreign-key and join hunting, plus table profiling, on MySQL
-- Credential-safe connection copying
-- Browser config form, with masked agent-facing reads
-- A guard that refuses write statements until the user explicitly confirms
-- Token-efficient defaults (limit 1 row, CSV)
+- Single config for MySQL and PostgreSQL connections
+- Optional `database` per connection, overrideable per command with `--database`
+- Coarse-grained `inspect-table` combining columns, foreign keys, row estimates, and date ranges on both engines
+- Ultra-compact plain-text output by default, with `--json` across query and discovery/status commands
+- SQL input via inline argument, `--file <path>`, or `-` (stdin)
+- Actionable error context (nearby tables/columns on errors) with automatic secret scrubbing
+- Write-operation guard requiring explicit `--user-confirmed`
 
 ## Layout
 
@@ -85,25 +55,11 @@ $DB profile orders orders
 plugins/database/
 ├── plugin.config.ts
 ├── src/
-│   ├── database.ts        CLI shell: config, lookup, sessions, rendering, gating
-│   ├── config-ui.ts       the browser form (plain data)
-│   ├── legacy-config.ts   one-time adoption of the former mysql/postgresql configs
-│   └── drivers/
-│       ├── types.ts       the engine seam
-│       ├── mysql.ts       mysql2 driver
-│       ├── postgresql.ts  pg driver
-│       └── index.ts       registry: type → driver
+│   ├── database.ts        CLI entrypoint and command wiring
+│   ├── helpers.ts         table suggestions, error context, inspect-table aggregation
+│   ├── config-ui.ts       browser config form definition
+│   ├── legacy-config.ts   one-time adoption of former mysql/postgresql configs
+│   └── drivers/           engine seam + mysql and postgresql drivers
 ├── skills/database/       SKILL.md and references
-└── dist/database.mjs      the shipped CLI
+└── dist/database.mjs      shipped CLI bundle
 ```
-
-Adding an engine means one driver file plus a registry entry; the shell, the
-write guard, result rendering and the config form are already engine-independent.
-
-## Migrating From The Former Plugins
-
-`mysql` and `postgresql` used to be separate plugins. The first time this plugin
-has no config of its own, it reads those two files, tags each connection with its
-engine, and reports what it moved. A name present in both keeps its MySQL
-connection under the original name; the other gains a `-<engine>` suffix. The old
-files are left untouched and are not read again.

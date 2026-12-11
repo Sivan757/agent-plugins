@@ -2,9 +2,19 @@ import type { PluginConfig } from "../../scripts/plugin-config";
 
 export default {
   name: "ticktick",
-  version: "0.7.1",
+  version: "1.0.0",
   description:
-    "Manage TickTick (Dida365) tasks, projects, tags, habits, kanban columns, folders, focus sessions, and productivity statistics via the bundled CLI.",
+    "Manage TickTick (Dida365) tasks, projects, folders, kanban columns, tags, habits, focus sessions, and countdowns through the official dida CLI.",
   author: { name: "Agent Plugins" },
-  keywords: ["ticktick", "dida365", "task", "todo", "habit", "pomodoro", "kanban", "productivity"],
+  keywords: [
+    "ticktick",
+    "dida365",
+    "dida",
+    "task",
+    "todo",
+    "habit",
+    "pomodoro",
+    "kanban",
+    "productivity",
+  ],
 } satisfies PluginConfig;

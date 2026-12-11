@@ -1,192 +1,47 @@
-# Complex Pipelines
-
-Use this guide for ecommerce, apparel, social, print-ready PNG, and transparent cutout workflows where the processing order affects quality, runtime, or alpha fidelity.
-
-## Issue Tree / MECE Frame
-
-Break the task into independent decisions before writing commands:
-
-```text
-1. Output contract
-   - pixel dimensions
-   - physical print size and DPI metadata
-   - transparent or opaque background
-   - required file format and file-size constraints
-
-2. Input inventory
-   - original source images
-   - cutouts, masks, or alpha channels
-   - print-size canvases
-   - trim boxes and placement offsets
-   - text, logos, labels, faces, or legal marks
-
-3. Enhancement strategy
-   - small subject first
-   - final canvas directly
-   - crop/tile comparison
-   - model alternatives
-
-4. Preservation strategy
-   - copy original alpha
-   - resize alpha
-   - preserve canvas placement
-   - restore DPI metadata
-
-5. Verification
-   - dimensions and density
-   - alpha diff and alpha bounding boxes
-   - visual crop comparisons
-   - batch timing and failure logs
-```
-
-## Pipeline DAG
-
-Represent the work as a DAG:
-
-```text
-probe inputs
-  -> decide subject/canvas route
-  -> run Real-ESRGAN on selected target
-  -> deterministic resize/composite with ImageMagick
-  -> copy or resize alpha mask
-  -> restore DPI metadata
-  -> verify dimensions/alpha/file sizes
-  -> inspect representative crops
-```
-
-Keep intermediate files when diagnosing quality:
-
-- native Real-ESRGAN x4 output
-- same-size clarity output
-- alpha-preserved output
-- comparison crops
-- logs with timing and parameters
+# Real-ESRGAN Pipelines
 
 ## Small Cutout To Print Canvas
 
-Use this when a final 300 DPI print PNG was created by enlarging a small transparent cutout. This often gives better quality and much lower runtime than enhancing the already enlarged canvas.
-
-Steps:
-
-1. Probe the cutout and print canvas:
+When a 300 DPI print canvas was built by enlarging a small cutout, enhance the cutout first, then place it into the target canvas (`<W>x<H>`, bbox `<bbox_w>x<bbox_h>+<x>+<y>`):
 
 ```bash
-magick identify -format '%f | %wx%h | res=%x,%y %[units] | channels=%[channels] | bytes=%b\n' cutouts/*.png print-300dpi/*.png
+# 1. Inspect bbox on existing print canvas (if matching an existing layout)
 magick print-300dpi/item.png -alpha extract -threshold 0 -format 'bbox=%@ full=%wx%h\n' info:
-```
 
-2. Upscale the cutout:
-
-```bash
+# 2. Upscale cutout folder
 realesrgan-ncnn-vulkan -i cutouts -o cutouts-x4 -n realesrgan-x4plus -s 4 -f png -j 1:2:2
-```
 
-3. Place the enhanced cutout into the print canvas at the original alpha bounding box:
+# 3. Place onto transparent print canvas
+magick -size <W>x<H> canvas:none \
+  \( cutouts-x4/item.png -trim +repage -resize <bbox_w>x<bbox_h>! \) \
+  -geometry +<x>+<y> -compose over -composite \
+  -units PixelsPerInch -density 300 item-cutout-x4-print.png
 
-```bash
-magick -size 3543x3661 canvas:none \
-  \( cutouts-x4/item.png -trim +repage -resize 2452x3147! \) \
-  -geometry +545+257 -compose over -composite \
-  -units PixelsPerInch -density 300 \
-  item-cutout-x4-to-print.png
-```
-
-4. If exact print alpha is required, copy the original print alpha:
-
-```bash
-magick \
-  \( item-cutout-x4-to-print.png -alpha off \) \
-  \( print-300dpi/item.png -alpha extract \) \
-  -compose CopyOpacity -composite \
-  -units PixelsPerInch -density 300 \
-  item-cutout-x4-to-print-alpha-preserved.png
+# 4. Optional: restore exact original print alpha
+magick \( item-cutout-x4-print.png -alpha off \) \( print-300dpi/item.png -alpha extract \) \
+  -compose CopyOpacity -composite -units PixelsPerInch -density 300 item-cutout-x4-alpha.png
 ```
 
 ## Direct Print-Canvas Clarity
 
-Use this when the print-size raster already contains meaningful detail and the user wants to compare same-size clarity.
+Use only when the full-size raster already carries fine detail worth enhancing:
 
-Steps:
+1. `realesrgan-ncnn-vulkan -i print.png -o print-x4.png -n realesrgan-x4plus -s 4 -f png -t 512 -j 1:2:2`
+2. Downsample back to `<W>x<H>!` with `-units PixelsPerInch -density 300` and optionally restore original alpha via `-compose CopyOpacity`.
 
-1. Run x4 with a tile size suitable for large images:
+## Comparison Matrix & QA
 
-```bash
-realesrgan-ncnn-vulkan \
-  -i print-300dpi/item.png \
-  -o print-native-x4/item.png \
-  -n realesrgan-x4plus \
-  -s 4 \
-  -f png \
-  -t 512 \
-  -j 1:2:2
-```
+Compare candidates at **identical final dimensions and alpha boundary**:
+- `A`: original cutout -> deterministic `magick` resize
+- `B`: cutout -> Real-ESRGAN x4 -> print canvas
+- `C`: print canvas -> Real-ESRGAN x4 -> downsample to `<W>x<H>`
+- `D`: print canvas -> deterministic unsharp only
 
-2. Downsample back to the original print dimensions:
+Inspect crops on: small text/numbers, logos/badges, transparent halos (see [checkerboard QA](../../magick/references/complex-workflows.md#alpha-and-composition-preview-loop)), high-contrast outlines, and flat regions where synthetic texture appears.
 
-```bash
-magick print-native-x4/item.png \
-  -resize 3543x3661! \
-  -units PixelsPerInch -density 300 \
-  print-clarity-same-size/item.png
-```
+## Failure Modes & Batch Discipline
 
-3. Copy original alpha when the same cutout boundary must be exact:
-
-```bash
-magick \
-  \( print-clarity-same-size/item.png -alpha off \) \
-  \( print-300dpi/item.png -alpha extract \) \
-  -compose CopyOpacity -composite \
-  -units PixelsPerInch -density 300 \
-  print-clarity-same-size-alpha-preserved/item.png
-```
-
-## Comparison Matrix
-
-For a serious quality decision, produce these candidates:
-
-```text
-A. original cutout -> deterministic print resize
-B. cutout -> Real-ESRGAN x4 -> print canvas
-C. print canvas -> Real-ESRGAN x4 -> downsample to original print size
-D. print canvas -> deterministic unsharp only
-```
-
-Compare at the same final dimensions and same alpha boundary. Do not compare a native 4x output against a same-size print output as if they serve the same delivery target.
-
-## Visual QA
-
-Inspect representative crops:
-
-- letter edges and small text
-- logo-like shapes and numbers
-- product edges and transparent halos
-- high-contrast black/white outlines
-- flat-color regions where AI noise is visible
-- repeated strokes or paint splashes where artifacts can look plausible but wrong
-
-Create crop sheets only when the user wants visual deliverables. Otherwise write outputs to named directories and report paths.
-
-## Failure Modes
-
-- DPI-only changes do not create detail.
-- Directly enhancing a large canvas can be much slower and may only sharpen interpolation artifacts.
-- Downsampling an enhanced image can alter semi-transparent edge pixels unless original alpha is copied back.
-- AI can distort text, numbers, logos, badges, faces, or product labels.
-- `-s 2` may still run an x4 model internally depending on the bundled model path, so benchmark instead of assuming it is much faster.
-- Huge native x4 outputs consume disk and memory quickly: 4x width and height means 16x pixels.
-
-## Batch Discipline
-
-Use a bounded output tree:
-
-```text
-upscale-tests/
-  cutouts-realesrgan-x4/
-  cutouts-realesrgan-x4-to-print-300dpi-alpha-preserved/
-  print-300dpi-realesrgan-x4-native/
-  print-300dpi-realesrgan-clarity-same-size-alpha-preserved/
-  reports/
-```
-
-Write a timing log with model, tile, `-j`, input dimensions, and elapsed seconds. Stop after one or two representative large files if the batch is minutes per image and the user has not explicitly asked for full processing.
+- Changing DPI alone does not add detail.
+- Enhancing an already-upscaled canvas often sharpens interpolation artifacts and takes minutes per file.
+- `-s 2` may still run an x4 model internally; benchmark 1–2 files (recording dimensions, tile, `-j`, elapsed seconds) before launching a full folder.
+- Keep outputs in separate named directories (`cutouts-x4/`, `print-x4/`, `final-300dpi/`, `logs/`).

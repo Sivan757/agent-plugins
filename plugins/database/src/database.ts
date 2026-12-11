@@ -1,39 +1,29 @@
 #!/usr/bin/env node
 
 /**
- * database.ts — query executor for every engine this plugin ships.
+ * database.ts — query executor for MySQL and PostgreSQL.
  *
- * Usage:
- *   node database.mjs query <connection> <sql> [options]
- *   node database.mjs list                          List connections
- *   node database.mjs test [name]                   Test connection(s)
- *   node database.mjs columns <connection> <table>  List a table's columns
- *   node database.mjs config --ui                   Open the configuration form
- *
- * Connections live in one file, each tagged with the engine it speaks:
- *   ~/.cache/agent-plugins/database/config.json
- *
- * The shell below is engine-independent: config load and adoption, connection
- * lookup, session lifecycle, the write guard, result rendering and capability
- * gating. Engine specifics live in `src/drivers/`.
+ * Connections live in ~/.cache/agent-plugins/database/config.json.
+ * Default output is ultra-compact plain text; pass --json for pure JSON.
  */
 
-import { Command } from 'commander';
+import { readFile } from 'node:fs/promises';
+import { Command, CommanderError } from 'commander';
 
 import {
   DEFAULT_COL_WIDTH,
   DEFAULT_ROW_LIMIT,
+  PluginError,
   assertWriteAllowed,
-  configPath,
   loadConfig as readStoredConfig,
   openConfigUI,
+  redactCachePath,
   renderRows,
-  requireConfigWithSetup,
   resolveQueryOptions,
   saveConfig,
+  scrubSecrets,
   summarizeConfig,
 } from '@agent-plugins/config-center';
-import type { Session } from './drivers/types.js';
 
 import { CONFIG_UI as DATABASE_CONFIG_UI } from './config-ui.js';
 import { adoptLegacyConnections } from './legacy-config.js';
@@ -50,18 +40,37 @@ import {
   type Capability,
   type ConnectionConfig,
   type DatabaseConfig,
+  type Session,
 } from './drivers/types.js';
+import {
+  extraContextForError,
+  fetchColumnsOrDiagnose,
+  formatErrorOutput,
+  inspectTableData,
+} from './helpers.js';
 
 const PLUGIN = 'database';
 const REASON_NEEDS_CONFIG = DATABASE_CONFIG_UI.reason ?? '';
+const VALID_FORMATS = new Set(['compact', 'csv', 'table', 'json']);
 
-function info(msg: string): void {
-  process.stderr.write(`[database] ${msg}\n`);
+class ExitCodeError extends Error {
+  constructor(public readonly exitCode: number = 1) {
+    super();
+  }
 }
 
-function die(msg: string): never {
-  console.error(`Error: ${msg}`);
-  process.exit(1);
+class CliError extends Error {
+  constructor(
+    message: string,
+    public readonly code: string = 'ERROR',
+    public readonly details?: { extraLines?: string[]; hints?: string[] },
+  ) {
+    super(message);
+  }
+}
+
+function die(msg: string, code = 'ERROR', details?: { extraLines?: string[]; hints?: string[] }): never {
+  throw new CliError(msg, code, details);
 }
 
 // ── Configuration ────────────────────────────────────────────────────────────
@@ -85,17 +94,13 @@ interface Resolved {
   connection: ConnectionConfig;
 }
 
-/**
- * Turn one stored entry into a driver plus a connection, refusing an entry whose
- * engine we do not ship rather than guessing.
- */
 function resolveConnection(name: string, raw: Record<string, unknown>): Resolved {
   const driver = driverForType(raw['type']);
   if (!driver) {
     const actual = raw['type'] === undefined ? 'missing' : JSON.stringify(raw['type']);
-    console.error(`Error: Connection "${name}" has type ${actual}; expected one of: ${knownTypes().join(', ')}.`);
-    console.error('Fix it with: database config --ui');
-    process.exit(1);
+    const msg = `Connection "${name}" has type ${actual}; expected one of: ${knownTypes().join(', ')}.`;
+    const hint = 'Fix it with: database config --ui';
+    die(msg, 'CONFIG_INVALID', { extraLines: [`Error: ${msg}`, hint], hints: [hint] });
   }
 
   const port = toPort(raw['port']);
@@ -115,12 +120,15 @@ function resolveConnection(name: string, raw: Record<string, unknown>): Resolved
   };
 }
 
-/** The database a command will actually reach, engine fallback included. */
 function reachableDatabase(resolved: Resolved): string | undefined {
   return effectiveDatabase(resolved.driver, resolved.connection);
 }
 
-function reportAdoption(report: { sources: string[]; adopted: number; renamed: Array<{ from: string; to: string; type: DriverType }> }): void {
+function reportAdoption(report: {
+  sources: string[];
+  adopted: number;
+  renamed: Array<{ from: string; to: string; type: DriverType }>;
+}): void {
   console.log(
     `Adopted ${report.adopted} connection(s) from the former ${report.sources.join(' and ')} plugin config.`,
   );
@@ -129,88 +137,112 @@ function reportAdoption(report: { sources: string[]; adopted: number; renamed: A
   }
 }
 
-/**
- * Read this plugin's config, adopting the former per-engine configs the first
- * time it has none of its own.
- */
-async function loadConfig(): Promise<DatabaseConfig> {
+function validateConfigShape(config: DatabaseConfig): void {
+  if (
+    config.connections !== undefined &&
+    (typeof config.connections !== 'object' || config.connections === null || Array.isArray(config.connections))
+  ) {
+    die(
+      'Invalid database config: "connections" must be an object keyed by connection name.',
+      'CONFIG_INVALID',
+      { hints: ['Fix it with: database config --ui'] },
+    );
+  }
+}
+
+async function loadConfig(quiet = false): Promise<DatabaseConfig> {
   const stored = await readStoredConfig<DatabaseConfig>(PLUGIN);
-  if (stored) return stored;
+  if (stored) {
+    validateConfigShape(stored);
+    return stored;
+  }
 
   const adoption = await adoptLegacyConnections();
   if (adoption) {
-    reportAdoption(adoption);
-    return (await readStoredConfig<DatabaseConfig>(PLUGIN)) ?? { connections: {} };
+    if (!quiet) reportAdoption(adoption);
+    const adopted = (await readStoredConfig<DatabaseConfig>(PLUGIN)) ?? { connections: {} };
+    validateConfigShape(adopted);
+    return adopted;
   }
 
-  return requireConfigWithSetup<DatabaseConfig>(PLUGIN, DATABASE_CONFIG_UI);
+  die(
+    'No database connections configured yet.',
+    'CONFIG_MISSING',
+    { hints: ['Run in background: node "${CLAUDE_PLUGIN_ROOT}/dist/database.mjs" config --ui'] },
+  );
 }
 
-async function resolveByName(name: string): Promise<Resolved> {
-  const config = await loadConfig();
+async function resolveByName(name: string, quiet = false): Promise<Resolved> {
+  const config = await loadConfig(quiet);
   const raw = (config.connections ?? {})[name];
   if (!raw) {
-    console.error(`Error: Connection "${name}" not found.`);
-    printConnectionList(config, console.error);
-    process.exit(1);
+    const listLines: string[] = [];
+    printConnectionList(config, (line) => listLines.push(line), true);
+    const msg = `Connection "${name}" not found.`;
+    die(msg, 'CONNECTION_NOT_FOUND', {
+      extraLines: [`Error: ${msg}`, ...listLines],
+      hints: listLines,
+    });
   }
   return resolveConnection(name, raw as unknown as Record<string, unknown>);
 }
 
-/** Print the stored connections; `write` picks stdout or stderr. */
-function printConnectionList(config: DatabaseConfig, write: (line: string) => void): void {
-  const names = Object.keys(config.connections ?? {});
-  if (names.length === 0) {
+function formatConnectionRows(config: DatabaseConfig): Array<{
+  name: string;
+  type: string;
+  host: string;
+  port: number | string;
+  database: string | null;
+}> {
+  return Object.entries(config.connections ?? {}).map(([name, value]) => {
+    const raw = value as unknown as Record<string, unknown>;
+    const driver = driverForType(raw['type']);
+    const port = toPort(raw['port']) ?? driver?.defaultPort ?? '?';
+    const database = toDatabase(raw['database']) ?? null;
+    return {
+      name,
+      type: driver ? driver.type : `unknown:${String(raw['type'])}`,
+      host: String(raw['host'] ?? ''),
+      port,
+      database,
+    };
+  });
+}
+
+function printConnectionList(
+  config: DatabaseConfig,
+  write: (line: string) => void,
+  withHeader = false,
+): void {
+  const rows = formatConnectionRows(config);
+  if (rows.length === 0) {
     write('No connections defined.');
     return;
   }
-  write('Available connections:');
-  for (const name of names) {
-    const raw = config.connections[name] as unknown as Record<string, unknown>;
-    const driver = driverForType(raw['type']);
-    const port = raw['port'] ?? driver?.defaultPort ?? '?';
-    // A connection may describe only a server, so the database is optional.
-    const database = toDatabase(raw['database']) ?? '(no default database)';
-    write(`  ${name} [${driver ? driver.type : `unknown:${String(raw['type'])}`}] → ${database} (${String(raw['host'] ?? '')}:${port})`);
+  if (withHeader) write('Available connections:');
+  for (const row of rows) {
+    const db = row.database ?? '(no default database)';
+    write(`  ${row.name} [${row.type}] → ${db} (${row.host}:${row.port})`);
   }
 }
 
-// ── Capability gating ────────────────────────────────────────────────────────
+// ── Capability gating & session lifecycle ────────────────────────────────────
 
 function requireCapability(driver: Driver, command: string, capability: Capability): void {
   if (driver.capabilities.has(capability)) return;
   const supported = enginesWith(capability);
-  console.error(`Error: \`${command}\` is not available for ${driver.type} connections.`);
-  console.error(`This connection is ${driver.type} (${driver.label}).`);
-  if (supported.length > 0) console.error(`Engines that support it: ${supported.join(', ')}.`);
-  process.exit(1);
+  const msg = `\`${command}\` is not available for ${driver.type} connections.`;
+  const hints = [`This connection is ${driver.type} (${driver.label}).`];
+  if (supported.length > 0) hints.push(`Engines that support it: ${supported.join(', ')}.`);
+  die(msg, 'UNSUPPORTED_CAPABILITY', { extraLines: [`Error: ${msg}`, ...hints], hints });
 }
 
-/**
- * Point a single command at another database. The connection's own database is
- * optional, so this is how one connection serves every database on a server.
- */
 function applyDatabaseOverride(resolved: Resolved, database?: string): Resolved {
   const target = toDatabase(database);
   if (!target) return resolved;
   return { ...resolved, connection: { ...resolved.connection, database: target } };
 }
 
-// ── Session lifecycle ────────────────────────────────────────────────────────
-
-/**
- * Render an engine error through the driver's own corrective hints and stop.
- */
-function failConnection(driver: Driver, err: unknown, connection: string, sql?: string): never {
-  for (const line of driver.describeError(err, { connection, sql })) {
-    console.error(line);
-  }
-  process.exit(1);
-}
-
-/**
- * Open a session, hand it to `fn`, and always close it.
- */
 async function withConnection<T>(
   resolved: Resolved,
   context: { sql?: string },
@@ -221,25 +253,61 @@ async function withConnection<T>(
     session = await resolved.driver.open(resolved.connection);
     return await fn(session);
   } catch (err) {
-    return failConnection(resolved.driver, err, resolved.name, context.sql);
+    const extra = await extraContextForError(resolved.driver, session, err, context.sql);
+    const lines = formatErrorOutput(
+      resolved.driver,
+      err,
+      { connection: resolved.name, sql: context.sql, password: resolved.connection.password },
+      extra,
+    );
+    const engineCode = asEngineError(err).code || 'QUERY_ERROR';
+    const msg = lines[0]?.replace(/^Error:\s*/, '') || 'Database operation failed.';
+    return die(msg, engineCode, { extraLines: lines, hints: lines.slice(1) });
   } finally {
     if (session) await session.close();
   }
 }
 
-// ── Output helpers ───────────────────────────────────────────────────────────
+// ── SQL input & formatting helpers ───────────────────────────────────────────
 
-function printDatabases(resolved: Resolved, names: string[]): void {
-  console.log('Available databases:');
-  for (const name of names) {
-    const marker = name === reachableDatabase(resolved) ? ' (default)' : '';
-    console.log(`  ${name}${marker}`);
+async function readStdin(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
   }
-  info(`${names.length} databases on ${resolved.connection.host}`);
+  return Buffer.concat(chunks).toString('utf8');
 }
 
-function containerLabel(target: { container?: string; table: string }): string {
-  return target.container ? `${target.container}.${target.table}` : target.table;
+async function resolveSqlInput(sqlArg: string | undefined, filePath: string | undefined): Promise<string> {
+  if (filePath && sqlArg !== undefined) {
+    die('Pass SQL as an argument, "-", or --file <path>, not both.');
+  }
+  let raw: string;
+  if (filePath) {
+    try {
+      raw = await readFile(filePath, 'utf8');
+    } catch (err) {
+      die(`Cannot read SQL file "${filePath}": ${(err as Error).message}`);
+    }
+  } else if (sqlArg === '-') {
+    raw = await readStdin();
+  } else if (sqlArg !== undefined) {
+    raw = sqlArg;
+  } else {
+    die('Missing SQL statement. Pass "<sql>", "-", or --file <path>.');
+  }
+  if (!raw.trim()) {
+    die('SQL statement is empty.');
+  }
+  return raw;
+}
+
+function formatRowEstimate(estimatedRows: number | null): string {
+  return estimatedRows == null ? '? rows' : `~${estimatedRows.toLocaleString()} rows`;
+}
+
+function stripMidnight(value: unknown): string {
+  return String(value).replace(/ 00:00:00$/, '');
 }
 
 // ── Main ─────────────────────────────────────────────────────────────────────
@@ -252,28 +320,50 @@ program
   .version('0.2.0')
   .option('--user-confirmed', 'Bypass the write-operation guard (after user approval)');
 
-// query command (default)
+// query command
 program
-  .command('query', { isDefault: true })
+  .command('query')
   .description('Execute a statement against a named connection')
   .argument('<connection>', 'Connection name')
-  .argument('<sql>', 'SQL statement to execute')
+  .argument('[sql]', 'SQL statement to execute, or "-" to read from stdin')
+  .option('--file <path>', 'Read SQL statement from a file')
   .option('--database <database>', 'Temporarily connect to this database without changing saved config')
-  .option('--format <fmt>', 'Output format: table|json|csv|compact', 'csv')
+  .option('--format <fmt>', 'Output format: compact|csv|table|json', 'compact')
+  .option('--json', 'Output pure JSON (alias for --format json)')
   .option('--params <json>', 'Parameterized query values as JSON array')
   .option('--limit <n>', 'Max rows to display (0 = unlimited)', String(DEFAULT_ROW_LIMIT))
   .option('--col-width <n>', 'Max column display width', String(DEFAULT_COL_WIDTH))
   .action(
     async (
       connection: string,
-      sql: string,
-      opts: { database?: string; format: string; params?: string; limit: string; colWidth: string },
+      sqlArg: string | undefined,
+      opts: {
+        file?: string;
+        database?: string;
+        format: string;
+        json?: boolean;
+        params?: string;
+        limit: string;
+        colWidth: string;
+      },
       command: Command,
     ) => {
-      const { format, params, rowLimit, colWidth } = resolveQueryOptions(opts);
-      assertWriteAllowed(sql, Boolean(command.optsWithGlobals()['userConfirmed']));
+      const formatName = opts.json ? 'json' : opts.format;
+      if (!VALID_FORMATS.has(formatName)) {
+        die(`Invalid --format "${formatName}". Expected one of: compact, csv, table, json.`, 'INVALID_FORMAT');
+      }
+      const { format, params, rowLimit, colWidth } = resolveQueryOptions(
+        { ...opts, format: formatName },
+        (msg, code) => die(msg, code),
+      );
+      const sql = await resolveSqlInput(sqlArg, opts.file);
+      assertWriteAllowed(
+        sql,
+        Boolean(command.optsWithGlobals()['userConfirmed']),
+        (msg, code) => die(msg, code),
+      );
 
-      const resolved = applyDatabaseOverride(await resolveByName(connection), opts.database);
+      const resolved = applyDatabaseOverride(await resolveByName(connection, formatName === 'json'), opts.database);
 
       await withConnection(resolved, { sql }, async (session) => {
         const result = await session.query(sql, params);
@@ -286,39 +376,12 @@ program
     },
   );
 
-// init command
-program
-  .command('init')
-  .description('Create config template')
-  .action(async () => {
-    const existing = await readStoredConfig<DatabaseConfig>(PLUGIN);
-    if (existing) {
-      die('Config already exists. Run `database config --ui` to edit it.');
-    }
-    await saveConfig(PLUGIN, { connections: {} });
-    console.log('Created config file.');
-    console.log('Add connections with: database config --ui');
-    console.log('');
-    console.log('Each connection carries its engine:');
-    console.log(
-      '  { "connections": { "orders": { "type": "mysql", "host": "127.0.0.1", "user": "root", "password": "" },',
-    );
-    console.log(
-      '                     "reporting": { "type": "postgresql", "host": "127.0.0.1", "user": "postgres", "password": "" } } }',
-    );
-    console.log('');
-    console.log('"database" is optional. Leave it out to describe a server and pick a');
-    console.log('database per command — see "databases", "--database", or database.table.');
-  });
-
 // config command: print the stored connections, or open the form to change them
 program
   .command('config')
   .description('Show the configured connections (passwords masked)')
   .option('--ui', 'open the configuration form, pre-filled, instead of only printing')
   .action(async (options: { ui?: boolean }) => {
-    // Read the raw stored config: `loadConfig` above would open the form by
-    // itself on an incomplete config, and this command decides that itself.
     let config = await readStoredConfig<DatabaseConfig>(PLUGIN);
 
     if (options.ui) {
@@ -336,16 +399,14 @@ program
     }
 
     if (!config) {
-      console.error(`No configuration yet. Run: database config --ui`);
-      process.exit(1);
+      die('No configuration yet. Run: database config --ui', 'CONFIG_MISSING');
     }
     for (const line of summarizeConfig(config, { spec: DATABASE_CONFIG_UI.spec })) console.log(line);
-    console.log(`configPath=${configPath(PLUGIN)}`);
   });
 
-// Kept as an alias: `setup` is what earlier docs and prompts tell users to run.
+// Hidden alias kept for backward compatibility and config-UI contract tests.
 program
-  .command('setup')
+  .command('setup', { hidden: true })
   .description('Open the browser configuration form (alias for `config --ui`)')
   .action(async () => {
     const existing = await readStoredConfig<DatabaseConfig>(PLUGIN);
@@ -354,8 +415,7 @@ program
       intent: existing ? 'edit' : 'create',
     });
     if (!saved) {
-      console.error('Configuration was not saved.');
-      process.exit(1);
+      die('Configuration was not saved.', 'CONFIG_NOT_SAVED');
     }
     console.log('Configuration saved.');
   });
@@ -364,8 +424,14 @@ program
 program
   .command('list')
   .description('List available connections')
-  .action(async () => {
-    printConnectionList(await loadConfig(), console.log);
+  .option('--json', 'Output JSON')
+  .action(async (opts: { json?: boolean }) => {
+    const config = await loadConfig(Boolean(opts.json));
+    if (opts.json) {
+      console.log(JSON.stringify({ connections: formatConnectionRows(config) }));
+      return;
+    }
+    printConnectionList(config, console.log);
   });
 
 // test command
@@ -374,38 +440,62 @@ program
   .description('Test connection(s)')
   .argument('[name]', 'Connection name to test (omit to test all)')
   .option('--database <database>', 'Temporarily connect to this database without changing saved config')
-  .action(async (name: string | undefined, opts: { database?: string }) => {
-    const config = await loadConfig();
+  .option('--json', 'Output JSON')
+  .action(async (name: string | undefined, opts: { database?: string; json?: boolean }) => {
+    const config = await loadConfig(Boolean(opts.json));
     const entries = Object.entries(config.connections ?? {});
     if (entries.length === 0) {
-      console.log('No connections defined.');
+      if (opts.json) console.log(JSON.stringify({ results: [] }));
+      else console.log('No connections defined.');
       return;
     }
 
     const selected = name ? entries.filter(([entryName]) => entryName === name) : entries;
     if (name && selected.length === 0) {
-      console.error(`Error: Connection "${name}" not found.`);
-      printConnectionList(config, console.error);
-      process.exit(1);
+      const listLines: string[] = [];
+      printConnectionList(config, (line) => listLines.push(line), true);
+      const msg = `Connection "${name}" not found.`;
+      die(msg, 'CONNECTION_NOT_FOUND', { extraLines: [`Error: ${msg}`, ...listLines], hints: listLines });
     }
+
+    const results: Array<{
+      name: string;
+      type: string;
+      ok: boolean;
+      database: string | null;
+      error?: string;
+    }> = [];
 
     for (const [entryName, raw] of selected) {
       const resolved = applyDatabaseOverride(
         resolveConnection(entryName, raw as unknown as Record<string, unknown>),
         opts.database,
       );
+      const db = reachableDatabase(resolved) ?? null;
       let session: Session | undefined;
       try {
         session = await resolved.driver.open(resolved.connection);
         await session.query(resolved.driver.healthCheck());
-        console.log(
-          `  ${entryName} [${resolved.driver.type}] → OK (${reachableDatabase(resolved) ?? 'no default database'})`,
-        );
+        results.push({ name: entryName, type: resolved.driver.type, ok: true, database: db });
+        if (!opts.json) {
+          console.log(`${entryName} [${resolved.driver.type}] → OK (${db ?? 'no default database'})`);
+        }
       } catch (err) {
-        console.log(`  ${entryName} [${resolved.driver.type}] → FAILED: ${asEngineError(err).message}`);
+        const msg = scrubSecrets(asEngineError(err).message, [resolved.connection.password]);
+        results.push({ name: entryName, type: resolved.driver.type, ok: false, database: db, error: msg });
+        if (!opts.json) {
+          console.log(`${entryName} [${resolved.driver.type}] → FAILED: ${msg}`);
+        }
       } finally {
         if (session) await session.close();
       }
+    }
+
+    if (opts.json) {
+      console.log(JSON.stringify({ results }));
+    }
+    if (results.some((r) => !r.ok)) {
+      throw new ExitCodeError(1);
     }
   });
 
@@ -417,33 +507,88 @@ program
   .argument('<schema_or_table>', 'Schema/database name, or table name if it is omitted')
   .argument('[table]', 'Table name (when the schema was given as the second argument)')
   .option('--database <database>', 'Temporarily connect to this database without changing saved config')
+  .option('--json', 'Output JSON')
   .action(
     async (
       connection: string,
       schemaOrTable: string,
       table: string | undefined,
-      opts: { database?: string },
+      opts: { database?: string; json?: boolean },
     ) => {
-      const resolved = applyDatabaseOverride(await resolveByName(connection), opts.database);
-      const target = table === undefined
-        ? { table: schemaOrTable }
-        : { container: schemaOrTable, table };
+      const resolved = applyDatabaseOverride(await resolveByName(connection, Boolean(opts.json)), opts.database);
+      const rawTarget = table === undefined ? { table: schemaOrTable } : { container: schemaOrTable, table };
 
       await withConnection(resolved, {}, async (session) => {
-        const columns = await resolved.driver.listColumns(session, target);
-        const label = containerLabel(target);
-        if (columns.length === 0) {
-          console.log(`(table "${label}" not found or empty)`);
+        const outcome = await fetchColumnsOrDiagnose(resolved.driver, session, resolved.name, rawTarget);
+        if (!outcome.ok) {
+          const msg = outcome.errorLines[0]?.replace(/^Error:\s*/, '') || 'Table not found.';
+          die(msg, 'TABLE_NOT_FOUND', { extraLines: outcome.errorLines, hints: outcome.errorLines.slice(1) });
+        }
+        if (opts.json) {
+          console.log(
+            JSON.stringify({ container: outcome.container, table: outcome.table, columns: outcome.columns }),
+          );
           return;
         }
-        for (const column of columns) {
+        for (const column of outcome.columns) {
           const detail = column.type ? ` (${column.type}${column.nullable ? ', nullable' : ''})` : '';
           console.log(`${column.name}${detail}`);
         }
-        info(`${columns.length} columns in ${label}`);
       });
     },
   );
+
+// inspect-table command — coarse-grained golden path combining columns + relationships + profile
+program
+  .command('inspect-table')
+  .description('Inspect a table: columns, foreign keys, row estimate, and date ranges')
+  .argument('<connection>', 'Connection name')
+  .argument('<table>', 'Table name (or database.table / schema.table)')
+  .option('--database <database>', 'Temporarily connect to this database without changing saved config')
+  .option('--json', 'Output JSON')
+  .action(async (connection: string, tableArg: string, opts: { database?: string; json?: boolean }) => {
+    const resolved = applyDatabaseOverride(await resolveByName(connection, Boolean(opts.json)), opts.database);
+    await withConnection(resolved, {}, async (session) => {
+      const outcome = await inspectTableData(resolved.driver, session, resolved.name, tableArg);
+      if (!outcome.ok) {
+        const msg = outcome.errorLines[0]?.replace(/^Error:\s*/, '') || 'Table not found.';
+        die(msg, 'TABLE_NOT_FOUND', { extraLines: outcome.errorLines, hints: outcome.errorLines.slice(1) });
+      }
+      const { inspection } = outcome;
+      if (opts.json) {
+        console.log(JSON.stringify(inspection));
+        return;
+      }
+
+      console.log(`${inspection.container}.${inspection.table} (${formatRowEstimate(inspection.estimatedRows)})`);
+      console.log('columns:');
+      for (const column of inspection.columns) {
+        const detail = column.type ? ` (${column.type}${column.nullable ? ', nullable' : ''})` : '';
+        console.log(`  ${column.name}${detail}`);
+      }
+      if (inspection.relationships.outgoing.length > 0) {
+        console.log('fk_out:');
+        for (const entry of inspection.relationships.outgoing) console.log(`  ${entry}`);
+      }
+      if (inspection.relationships.incoming.length > 0) {
+        console.log('fk_in:');
+        for (const entry of inspection.relationships.incoming) console.log(`  ${entry}`);
+      }
+      if (inspection.relationships.joinCandidates.length > 0) {
+        console.log(`join_candidates: ${inspection.relationships.joinCandidates.join(', ')}`);
+      }
+      if (inspection.dateRanges.length > 0) {
+        console.log('dates:');
+        for (const range of inspection.dateRanges) {
+          if (range.min == null && range.max == null) {
+            console.log(`  ${range.column}: (all NULL)`);
+          } else {
+            console.log(`  ${range.column}: ${stripMidnight(range.min)} → ${stripMidnight(range.max)}`);
+          }
+        }
+      }
+    });
+  });
 
 // databases command
 program
@@ -451,10 +596,19 @@ program
   .description('List all databases on the connection')
   .argument('<connection>', 'Connection name')
   .option('--database <database>', 'Temporarily connect to this database without changing saved config')
-  .action(async (connection: string, opts: { database?: string }) => {
-    const resolved = applyDatabaseOverride(await resolveByName(connection), opts.database);
+  .option('--json', 'Output JSON')
+  .action(async (connection: string, opts: { database?: string; json?: boolean }) => {
+    const resolved = applyDatabaseOverride(await resolveByName(connection, Boolean(opts.json)), opts.database);
     await withConnection(resolved, {}, async (session) => {
-      printDatabases(resolved, await resolved.driver.listDatabases(session));
+      const names = await resolved.driver.listDatabases(session);
+      const def = reachableDatabase(resolved) ?? null;
+      if (opts.json) {
+        console.log(JSON.stringify({ databases: names, default: def }));
+        return;
+      }
+      for (const name of names) {
+        console.log(`${name}${name === def ? ' (default)' : ''}`);
+      }
     });
   });
 
@@ -464,14 +618,17 @@ program
   .description("List all schemas in the connection's database")
   .argument('<connection>', 'Connection name')
   .option('--database <database>', 'Temporarily connect to this database without changing saved config')
-  .action(async (connection: string, opts: { database?: string }) => {
-    const resolved = applyDatabaseOverride(await resolveByName(connection), opts.database);
+  .option('--json', 'Output JSON')
+  .action(async (connection: string, opts: { database?: string; json?: boolean }) => {
+    const resolved = applyDatabaseOverride(await resolveByName(connection, Boolean(opts.json)), opts.database);
     requireCapability(resolved.driver, 'schemas', 'schemas');
     await withConnection(resolved, {}, async (session) => {
       const schemas = await resolved.driver.listSchemas!(session);
-      console.log('Available schemas:');
-      for (const schema of schemas) console.log(`  ${schema}`);
-      info(`${schemas.length} schemas`);
+      if (opts.json) {
+        console.log(JSON.stringify({ schemas }));
+        return;
+      }
+      for (const schema of schemas) console.log(schema);
     });
   });
 
@@ -482,41 +639,50 @@ program
   .argument('<connection>', 'Connection name')
   .argument('<table>', 'Table name or pattern (e.g. %user%)')
   .option('--database <database>', 'Temporarily connect to this database without changing saved config')
-  .action(async (connection: string, table: string, opts: { database?: string }) => {
-    const resolved = applyDatabaseOverride(await resolveByName(connection), opts.database);
+  .option('--json', 'Output JSON')
+  .action(async (connection: string, table: string, opts: { database?: string; json?: boolean }) => {
+    const resolved = applyDatabaseOverride(await resolveByName(connection, Boolean(opts.json)), opts.database);
     await withConnection(resolved, {}, async (session) => {
       const locations = await resolved.driver.findTable(session, table);
       if (locations.length === 0) {
-        console.error(`Table "${table}" not found in any ${resolved.driver.containerLabel} on this connection.`);
-        if (!table.includes('%')) {
-          console.error(`Hint: Try a fuzzy search with: database find-table ${connection} "%${table}%"`);
-        }
-        process.exit(1);
+        const msg = `Table "${table}" not found in any ${resolved.driver.containerLabel} on this connection.`;
+        const hints = table.includes('%') ? [] : [`Hint: Try fuzzy search: database find-table ${connection} "%${table}%"`];
+        die(msg, 'TABLE_NOT_FOUND', { extraLines: [`Error: ${msg}`, ...hints], hints });
+      }
+      if (opts.json) {
+        console.log(JSON.stringify({ locations }));
+        return;
       }
       for (const location of locations) {
-        const rows = location.estimatedRows == null ? '?' : `~${location.estimatedRows.toLocaleString()}`;
-        console.log(`${location.container}.${location.table} (~${rows} rows)`);
+        console.log(`${location.container}.${location.table} (${formatRowEstimate(location.estimatedRows)})`);
       }
-      const first = locations[0];
-      info(`Found in ${locations.length} location(s). Use ${resolved.driver.containerLabel}.table syntax in queries, e.g.:`);
-      info(`  database query ${connection} "SELECT * FROM ${first.container}.${first.table} LIMIT 1"`);
     });
   });
 
 // search-columns command
 program
   .command('search-columns')
-  .description('Search for columns by name pattern across every database')
+  .description('Search for columns by name pattern across every database/schema')
   .argument('<connection>', 'Connection name')
   .argument('<pattern>', 'Column name pattern (SQL LIKE, e.g. %price%)')
-  .action(async (connection: string, pattern: string) => {
-    const resolved = await resolveByName(connection);
+  .option('--database <database>', 'Limit search to this database')
+  .option('--json', 'Output JSON')
+  .action(async (connection: string, pattern: string, opts: { database?: string; json?: boolean }) => {
+    const resolved = applyDatabaseOverride(await resolveByName(connection, Boolean(opts.json)), opts.database);
     requireCapability(resolved.driver, 'search-columns', 'search-columns');
     await withConnection(resolved, {}, async (session) => {
-      const matches = await resolved.driver.searchColumns!(session, pattern);
+      // On MySQL, a database is a table container so --database narrows the schema filter.
+      // On PostgreSQL, applyDatabaseOverride already connected to the target database.
+      const containerFilter = resolved.driver.type === 'mysql' ? toDatabase(opts.database) : undefined;
+      const matches = await resolved.driver.searchColumns!(session, pattern, {
+        ...(containerFilter ? { container: containerFilter } : {}),
+      });
       if (matches.length === 0) {
-        console.error(`No columns matching "${pattern}" found in any user database.`);
-        process.exit(1);
+        die(`No columns matching "${pattern}" found.`, 'COLUMNS_NOT_FOUND');
+      }
+      if (opts.json) {
+        console.log(JSON.stringify({ matches }));
+        return;
       }
       const grouped = new Map<string, string[]>();
       for (const match of matches) {
@@ -525,10 +691,9 @@ program
         existing.push(`${match.column} (${match.type})`);
         grouped.set(key, existing);
       }
-      for (const [table, columns] of grouped) {
-        console.log(`${table}: ${columns.join(', ')}`);
+      for (const [tbl, columns] of grouped) {
+        console.log(`${tbl}: ${columns.join(', ')}`);
       }
-      info(`Found ${matches.length} matching columns in ${grouped.size} tables`);
     });
   });
 
@@ -537,30 +702,28 @@ program
   .command('relationships')
   .description('Show foreign keys and potential join columns for a table')
   .argument('<connection>', 'Connection name')
-  .argument('<table>', 'Table name (or database.table)')
+  .argument('<table>', 'Table name (or database.table / schema.table)')
   .option('--database <database>', 'Resolve an unqualified table against this database')
-  .action(async (connection: string, table: string, opts: { database?: string }) => {
-    const resolved = applyDatabaseOverride(await resolveByName(connection), opts.database);
+  .option('--json', 'Output JSON')
+  .action(async (connection: string, table: string, opts: { database?: string; json?: boolean }) => {
+    const resolved = applyDatabaseOverride(await resolveByName(connection, Boolean(opts.json)), opts.database);
     requireCapability(resolved.driver, 'relationships', 'relationships');
     await withConnection(resolved, {}, async (session) => {
       const found = await resolved.driver.relationships!(session, { table });
-      console.log(`Table: ${containerLabel({ container: found.container, table: found.table })}`);
-      console.log('');
-
-      const section = (title: string, entries: string[]): void => {
-        console.log(`${title}:`);
-        if (entries.length === 0) console.log('  (none)');
-        else for (const entry of entries) console.log(`  ${entry}`);
-        console.log('');
-      };
-
-      section(`Foreign keys FROM ${found.table}`, found.outgoing);
-      section(`Foreign keys TO ${found.table}`, found.incoming);
-      section(
-        'Potential join columns (by naming convention)',
-        found.joinCandidates.length === 0 ? [] : [`${found.table} has: ${found.joinCandidates.join(', ')}`],
+      if (opts.json) {
+        console.log(JSON.stringify(found));
+        return;
+      }
+      console.log(`table: ${found.container}.${found.table}`);
+      console.log('fk_out:');
+      if (found.outgoing.length === 0) console.log('  (none)');
+      else for (const entry of found.outgoing) console.log(`  ${entry}`);
+      console.log('fk_in:');
+      if (found.incoming.length === 0) console.log('  (none)');
+      else for (const entry of found.incoming) console.log(`  ${entry}`);
+      console.log(
+        `join_candidates: ${found.joinCandidates.length === 0 ? '(none)' : found.joinCandidates.join(', ')}`,
       );
-      info('Relationship scan complete');
     });
   });
 
@@ -569,28 +732,30 @@ program
   .command('profile')
   .description('Show a table profile: row estimate and date ranges')
   .argument('<connection>', 'Connection name')
-  .argument('<table>', 'Table name (or database.table)')
+  .argument('<table>', 'Table name (or database.table / schema.table)')
   .option('--database <database>', 'Resolve an unqualified table against this database')
-  .action(async (connection: string, table: string, opts: { database?: string }) => {
-    const resolved = applyDatabaseOverride(await resolveByName(connection), opts.database);
+  .option('--json', 'Output JSON')
+  .action(async (connection: string, table: string, opts: { database?: string; json?: boolean }) => {
+    const resolved = applyDatabaseOverride(await resolveByName(connection, Boolean(opts.json)), opts.database);
     requireCapability(resolved.driver, 'profile', 'profile');
     await withConnection(resolved, {}, async (session) => {
       const profile = await resolved.driver.profile!(session, { table });
-      console.log(`Table: ${containerLabel({ container: profile.container, table: profile.table })}`);
-      console.log(`Rows: ~${profile.estimatedRows == null ? '?' : profile.estimatedRows.toLocaleString()}`);
-
+      if (opts.json) {
+        console.log(JSON.stringify(profile));
+        return;
+      }
+      console.log(`table: ${profile.container}.${profile.table}`);
+      console.log(`rows: ${formatRowEstimate(profile.estimatedRows)}`);
       if (profile.dateRanges.length > 0) {
-        console.log('Date ranges:');
+        console.log('dates:');
         for (const range of profile.dateRanges) {
           if (range.min == null && range.max == null) {
             console.log(`  ${range.column}: (all NULL)`);
-            continue;
+          } else {
+            console.log(`  ${range.column}: ${stripMidnight(range.min)} → ${stripMidnight(range.max)}`);
           }
-          const strip = (value: unknown): string => String(value).replace(/ 00:00:00$/, '');
-          console.log(`  ${range.column}: ${strip(range.min)} → ${strip(range.max)}`);
         }
       }
-      info('Profile complete');
     });
   });
 
@@ -606,15 +771,16 @@ program
     const config = await loadConfig();
     const connectionSource = (config.connections ?? {})[source];
     if (!connectionSource) {
-      console.error(`Error: Source connection "${source}" not found.`);
-      printConnectionList(config, console.error);
-      process.exit(1);
+      const listLines: string[] = [];
+      printConnectionList(config, (line) => listLines.push(line), true);
+      const msg = `Source connection "${source}" not found.`;
+      die(msg, 'CONNECTION_NOT_FOUND', { extraLines: [`Error: ${msg}`, ...listLines], hints: listLines });
     }
 
     const resolved = resolveConnection(source, connectionSource as unknown as Record<string, unknown>);
 
     if ((config.connections ?? {})[target] && !opts.overwrite) {
-      die(`Connection "${target}" already exists. Re-run with --overwrite to replace it.`);
+      die(`Connection "${target}" already exists. Re-run with --overwrite to replace it.`, 'CONNECTION_EXISTS');
     }
 
     await saveConfig(PLUGIN, {
@@ -627,4 +793,98 @@ program
     console.log(`Copied connection "${source}" to "${target}" with database "${opts.database}".`);
   });
 
-program.parseAsync();
+function hasJsonOutputFlag(argv: string[]): boolean {
+  if (argv.includes('--json')) return true;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--format' && argv[i + 1] === 'json') return true;
+    if (argv[i] === '--format=json') return true;
+  }
+  return false;
+}
+
+async function main(argv: string[]): Promise<number> {
+  const jsonMode = hasJsonOutputFlag(argv);
+  let commanderErr = '';
+  const configureCmd = (cmd: Command): void => {
+    cmd.configureOutput({
+      writeOut: (str: string) => process.stdout.write(str),
+      writeErr: (str: string) => {
+        if (jsonMode) {
+          commanderErr += str;
+        } else {
+          process.stderr.write(str);
+        }
+      },
+    });
+    cmd.exitOverride();
+  };
+  configureCmd(program);
+  for (const cmd of program.commands) configureCmd(cmd);
+
+  try {
+    await program.parseAsync(argv, { from: 'user' });
+    return 0;
+  } catch (err) {
+    if (err instanceof ExitCodeError) {
+      return err.exitCode;
+    }
+    if (err instanceof CommanderError) {
+      const exitCode = typeof err.exitCode === "number" ? err.exitCode : 1;
+      if (exitCode === 0) return 0;
+      if (jsonMode) {
+        const msg = (commanderErr || err.message).replace(/^error:\s*/i, '').trim();
+        console.log(JSON.stringify({ ok: false, code: 'INVALID_ARGS', error: redactCachePath(msg) }));
+      }
+      return exitCode;
+    }
+    if (err instanceof CliError) {
+      const safeMsg = redactCachePath(err.message);
+      const safeHints = err.details?.hints?.map((h) => redactCachePath(h));
+      if (jsonMode) {
+        console.log(
+          JSON.stringify({
+            ok: false,
+            code: err.code,
+            error: safeMsg,
+            ...(safeHints && safeHints.length > 0 ? { hints: safeHints } : {}),
+          }),
+        );
+      } else if (err.details?.extraLines && err.details.extraLines.length > 0) {
+        for (const line of err.details.extraLines) console.error(redactCachePath(line));
+      } else {
+        console.error(`Error: ${safeMsg}`);
+        if (safeHints) for (const hint of safeHints) console.error(hint);
+      }
+      return 1;
+    }
+    if (err instanceof PluginError) {
+      const rawMsg =
+        err.code === 'CONFIG_INVALID'
+          ? 'Database config is invalid JSON. Repair it with: database config --ui'
+          : err.message;
+      const safeMsg = redactCachePath(rawMsg);
+      if (jsonMode) {
+        console.log(
+          JSON.stringify({
+            ok: false,
+            code: err.code,
+            error: safeMsg,
+            ...(err.code === 'CONFIG_INVALID' ? { hints: ['Fix it with: database config --ui'] } : {}),
+          }),
+        );
+      } else {
+        console.error(`Error: ${safeMsg}`);
+      }
+      return 1;
+    }
+    const safeMsg = redactCachePath(asEngineError(err).message || 'Unexpected error.');
+    if (jsonMode) {
+      console.log(JSON.stringify({ ok: false, code: 'ERROR', error: safeMsg }));
+    } else {
+      console.error(`Error: ${safeMsg}`);
+    }
+    return 1;
+  }
+}
+
+main(process.argv.slice(2)).then((code) => process.exit(code));

@@ -26,6 +26,9 @@ the environment-variable names.
 CC_BIN="<config-center plugin>/dist/config-center.mjs"
 SPEC="<your skill directory>/toolx.spec.json"
 
+# Non-blocking check before running
+node "$CC_BIN" check --spec "$SPEC" toolx
+
 # First-time setup: open the structured form for the user to fill (background task)
 node "$CC_BIN" edit --spec "$SPEC" toolx
 

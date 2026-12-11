@@ -16,7 +16,7 @@ Agent Plugins follows a "smart Agent, simple tool" architecture. Plugins are exe
 ### Error Feedback
 
 - Fail fast when an operation cannot continue. Do not silently mask failures with hidden retries, local rollbacks, or alternate flows unless the command explicitly documents that behavior.
-- Error output must include actionable context. When an Agent likely hallucinated an argument, return nearby ground truth with the error. Examples: existing database columns for an unknown column, available projects/columns for an unknown TickTick target, valid account names for a missing account, or matching candidates for a not-found ID.
+- Error output must include actionable context. When an Agent likely hallucinated an argument, return nearby ground truth with the error. Examples: existing database columns for an unknown column, valid account names for a missing account, or matching candidates for a not-found ID.
 - Prefer returning the next viable command or corrective input shape over generic failure text. The goal is not for the tool to decide; the goal is to give the Agent a precise path for reflection and recovery.
 - Keep sensitive values out of diagnostics. Redact tokens, passwords, cookies, and full secret-bearing URLs.
 

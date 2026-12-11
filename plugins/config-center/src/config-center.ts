@@ -5,7 +5,8 @@
  * Security boundary: NEVER print plaintext config values or the cache path.
  * - `get`/`show` always print redacted output, with each value's length so a
  *   truncated paste is visible without the value ever being printed.
- * - `init`/`edit`/`form` launch the HTML UI (local HTTP server + React app).
+ * - `check` performs a non-blocking readiness & credential check without launching UI.
+ * - `edit`/`init`/`form` launch the HTML UI (local HTTP server + React app).
  * - `run` executes a CLI with credentials injected as environment variables,
  *   as declared by a plugin spec file.
  * - No `set` command. No `--plaintext` flag. No `--debug` flag.
@@ -14,12 +15,14 @@
 import { Command, CommanderError } from 'commander';
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
-import { cacheRoot, loadConfig } from './config-store.js';
-import { redactStructure } from './redact.js';
+import { loadConfig, redactCachePath } from './config-store.js';
+export { redactCachePath } from './config-store.js';
+import { maskFully, redactStructure } from './redact.js';
 import { launchUI } from './launch-ui.js';
 import { openConfigUI } from './config-flow.js';
-import { loadPluginSpec, type PluginSpec } from './plugin-spec.js';
-import { runWithEnv, ChildExitError } from './bridge.js';
+import { loadPluginSpec } from './plugin-spec.js';
+import { checkEnvReadiness, runWithEnv, ChildExitError } from './bridge.js';
+import { assessCredentials } from './verification.js';
 import { PluginError } from './errors.js';
 
 // Re-export CLIOutput so existing importers (and tests) keep compiling.
@@ -31,14 +34,208 @@ const defaultOutput: CLIOutput = {
   stderr: (s: string) => process.stderr.write(s),
 };
 
-function buildProgram(output: CLIOutput): Command {
+/** Signals a non-zero exit code after output has already been written. */
+class ExitCodeError extends Error {
+  constructor(public readonly exitCode: number = 1) {
+    super();
+  }
+}
+
+const MAX_JSON_REDACT_DEPTH = 3;
+
+function redactJsonValue(value: unknown, depth = 0): unknown {
+  if (value === null || value === undefined || value === '') {
+    return null;
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) return [];
+    if (depth >= MAX_JSON_REDACT_DEPTH) {
+      return `<array: ${value.length} item${value.length === 1 ? '' : 's'}>`;
+    }
+    return value.map((item) => redactJsonValue(item, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>);
+    if (entries.length === 0) return {};
+    if (depth >= MAX_JSON_REDACT_DEPTH) {
+      return `<object: ${entries.length} key${entries.length === 1 ? '' : 's'}>`;
+    }
+    return Object.fromEntries(
+      entries.map(([k, v]) => [k, redactJsonValue(v, depth + 1)]),
+    );
+  }
+  return maskFully(String(value));
+}
+
+interface KeySummary {
+  setKeys: string[];
+  unsetKeys: string[];
+  secretValues: string[];
+}
+
+function collectKeySummary(config: Record<string, unknown> | null): KeySummary {
+  const setKeys: string[] = [];
+  const unsetKeys: string[] = [];
+  const secretPairs: Array<[string, string]> = [];
+
+  if (!config) {
+    return { setKeys, unsetKeys, secretValues: [] };
+  }
+
+  const walk = (path: string, current: unknown, depth: number): void => {
+    if (current === null || current === undefined || current === '') {
+      unsetKeys.push(path);
+      return;
+    }
+    if (typeof current === 'number' || typeof current === 'boolean') {
+      setKeys.push(path);
+      return;
+    }
+    if (Array.isArray(current)) {
+      if (current.length === 0) {
+        unsetKeys.push(path);
+        return;
+      }
+      if (depth >= MAX_JSON_REDACT_DEPTH) {
+        setKeys.push(path);
+        return;
+      }
+      current.forEach((item, index) => walk(`${path}[${index}]`, item, depth + 1));
+      return;
+    }
+    if (typeof current === 'object') {
+      const entries = Object.entries(current as Record<string, unknown>);
+      if (entries.length === 0) {
+        unsetKeys.push(path);
+        return;
+      }
+      if (depth >= MAX_JSON_REDACT_DEPTH) {
+        setKeys.push(path);
+        return;
+      }
+      for (const [k, v] of entries) {
+        walk(`${path}.${k}`, v, depth + 1);
+      }
+      return;
+    }
+    const text = String(current);
+    setKeys.push(path);
+    secretPairs.push([path, text]);
+  };
+
+  for (const [k, v] of Object.entries(config)) {
+    walk(k, v, 0);
+  }
+
+  secretPairs.sort((a, b) => a[0].localeCompare(b[0]));
+  return {
+    setKeys,
+    unsetKeys,
+    secretValues: secretPairs.map(([, val]) => val),
+  };
+}
+
+async function runGet(
+  plugin: string,
+  key: string | undefined,
+  json: boolean,
+  output: CLIOutput,
+): Promise<void> {
+  let config: Record<string, unknown> | null;
+  try {
+    config = await loadConfig<Record<string, unknown>>(plugin);
+  } catch (err) {
+    if (err instanceof PluginError && err.code === 'CONFIG_INVALID') {
+      throw new PluginError(
+        `Stored config for "${plugin}" is invalid JSON. Repair it via: config-center edit ${plugin}`,
+        'CONFIG_INVALID',
+      );
+    }
+    throw err;
+  }
+
+  if (json) {
+    if (key === undefined) {
+      output.stdout(
+        `${JSON.stringify({
+          plugin,
+          configured: Boolean(config),
+          values: config ? redactJsonValue(config) : {},
+        })}\n`,
+      );
+      return;
+    }
+    const raw = config?.[key];
+    const set = raw !== null && raw !== undefined && raw !== '';
+    const payload: Record<string, unknown> = {
+      plugin,
+      key,
+      set,
+      value: redactJsonValue(raw),
+    };
+    if (typeof raw === 'string' && raw !== '') {
+      payload.length = raw.length;
+    }
+    output.stdout(`${JSON.stringify(payload)}\n`);
+    return;
+  }
+
+  if (key === undefined) {
+    if (!config) {
+      output.stdout('# no config\n');
+      return;
+    }
+    for (const [k, v] of Object.entries(config)) {
+      for (const line of redactStructure(k, v, { lengths: true })) {
+        output.stdout(`${line}\n`);
+      }
+    }
+    return;
+  }
+
+  for (const line of redactStructure(key, config?.[key], { lengths: true })) {
+    output.stdout(`${line}\n`);
+  }
+}
+
+async function runLaunchUI(
+  plugin: string | undefined,
+  specPath: string | undefined,
+  output: CLIOutput,
+): Promise<void> {
+  const spec = specPath ? loadPluginSpec(resolve(specPath)) : undefined;
+  if (spec && plugin && spec.plugin !== plugin) {
+    throw new PluginError(
+      `The spec file "${specPath}" stores its configuration under "${spec.plugin}", ` +
+        `which does not match the plugin named on the command line ("${plugin}").`,
+      'CONFIG_INVALID',
+    );
+  }
+  const handle = launchUI(plugin, {
+    spec: spec?.form,
+    output,
+    open: !process.env.CC_UI_NO_OPEN,
+    timeoutMs: process.env.CC_UI_TIMEOUT_MS ? Number(process.env.CC_UI_TIMEOUT_MS) : undefined,
+  });
+  await handle.ready;
+  await handle.done;
+}
+
+function buildProgram(
+  output: CLIOutput,
+  jsonMode = false,
+  onCommanderErr?: (str: string) => void,
+): Command {
   const program = new Command();
 
   program
     .name('config-center')
     .description(
       'Manage plugin credentials and env config. ' +
-        'Reads are always redacted; modifications require the HTML UI.'
+        'Reads are always redacted; edits require the HTML UI.',
     );
 
   // Route ALL commander output (errors, help, usage) through the I/O object
@@ -46,77 +243,102 @@ function buildProgram(output: CLIOutput): Command {
   const configureCmd = (cmd: Command) => {
     cmd.configureOutput({
       writeOut: (str: string) => output.stdout(str),
-      writeErr: (str: string) => output.stderr(str),
+      writeErr: (str: string) => {
+        if (jsonMode && onCommanderErr) {
+          onCommanderErr(str);
+        } else {
+          output.stderr(str);
+        }
+      },
     });
     // exitOverride must be applied to EACH subcommand, not just the parent.
-    // Otherwise subcommand errors (e.g. missing required argument) call
-    // process.exit directly, bypassing the override and killing the test runner.
     cmd.exitOverride();
   };
 
-  // Apply to the parent program...
   configureCmd(program);
 
   program
     .command('get <plugin> [key]')
-    .description(
-      'Print a redacted value for the requested key, or KEY=<not set> if absent. ' +
-        'Without a key, prints all top-level keys redacted; nested objects are ' +
-        'flattened to dotted paths so key names stay visible without plaintext.'
-    )
-    .action(async (plugin: string, key?: string) => {
-      const config = await loadConfig<Record<string, unknown>>(plugin);
-      if (key === undefined) {
-        if (!config) {
-          output.stdout('# no config\n');
-          return;
-        }
-        for (const [k, v] of Object.entries(config)) {
-          for (const line of redactStructure(k, v, { lengths: true })) {
-            output.stdout(`${line}\n`);
-          }
-        }
-        return;
-      }
-      // redactStructure handles absent keys (undefined -> <not set>), absent
-      // configs (config?.[key] is undefined), and nested objects in one shot.
-      for (const line of redactStructure(key, config?.[key], { lengths: true })) {
-        output.stdout(`${line}\n`);
-      }
+    .description('Print redacted config values (or KEY=<not set> if absent).')
+    .option('--json', 'Output pure JSON with redacted values')
+    .action(async (plugin: string, key?: string, options?: { json?: boolean }) => {
+      await runGet(plugin, key, Boolean(options?.json), output);
     });
 
   program
-    .command('show <plugin>')
-    .description('Print all top-level keys redacted.')
-    .action(async (plugin: string) => {
+    .command('check <plugin>')
+    .description('Non-blocking check of stored config and required keys (exits non-zero if incomplete).')
+    .option('--spec <file>', 'Plugin spec JSON declaring required keys')
+    .option('--json', 'Output pure JSON status')
+    .action(async (plugin: string, options: { spec?: string; json?: boolean }) => {
+      const spec = options.spec ? loadPluginSpec(resolve(options.spec)) : undefined;
+      if (spec && spec.plugin !== plugin) {
+        throw new PluginError(
+          `The spec file "${options.spec}" stores its configuration under "${spec.plugin}", ` +
+            `which does not match the plugin named on the command line ("${plugin}").`,
+          'CONFIG_INVALID',
+        );
+      }
+
       const config = await loadConfig<Record<string, unknown>>(plugin);
+      const missingKeys = spec ? checkEnvReadiness(spec, config) : [];
+      const { setKeys, unsetKeys, secretValues } = collectKeySummary(config);
+      const assessment = assessCredentials(plugin, secretValues);
+
+      let status: 'ready' | 'missing_keys' | 'no_config';
       if (!config) {
-        output.stdout('# no config\n');
-        return;
+        status = 'no_config';
+      } else if (spec) {
+        status = missingKeys.length === 0 ? 'ready' : 'missing_keys';
+      } else {
+        status = setKeys.length > 0 ? 'ready' : 'missing_keys';
       }
-      for (const [k, v] of Object.entries(config)) {
-        for (const line of redactStructure(k, v, { lengths: true })) {
-          output.stdout(`${line}\n`);
-        }
-      }
-    });
 
-  program
-    .command('init [plugin]')
-    .description('Bootstrap a plugin config directory and open the HTML UI.')
-    .option('--spec <file>', 'Plugin spec JSON declaring the structured form to render')
-    .action(async (plugin?: string, options?: { spec?: string }) => {
-      const spec = options?.spec
-        ? loadPluginSpec(resolve(options.spec)).form
-        : undefined;
-      const handle = launchUI(plugin, {
-        spec,
-        output,
-        open: !process.env.CC_UI_NO_OPEN,
-        timeoutMs: process.env.CC_UI_TIMEOUT_MS ? Number(process.env.CC_UI_TIMEOUT_MS) : undefined,
-      });
-      await handle.ready;
-      await handle.done;
+      const next =
+        status === 'ready'
+          ? null
+          : options.spec
+            ? `config-center edit --spec ${options.spec} ${plugin}`
+            : `config-center edit ${plugin}`;
+
+      if (options.json) {
+        output.stdout(
+          `${JSON.stringify({
+            plugin,
+            status,
+            configured: Boolean(config),
+            keys: setKeys,
+            unsetKeys,
+            missingKeys,
+            changedSinceVerification: assessment.changedSinceVerification,
+            verifiedAt: assessment.verification?.verifiedAt ?? null,
+            verificationSummary: status === 'no_config' ? null : assessment.summary,
+            next,
+          })}\n`,
+        );
+      } else {
+        const lines = [`status: ${status}`];
+        if (missingKeys.length > 0) {
+          lines.push(`missing: ${missingKeys.join(', ')}`);
+        }
+        if (setKeys.length > 0) {
+          lines.push(`keys: ${setKeys.join(', ')}`);
+        }
+        if (unsetKeys.length > 0 && missingKeys.length === 0) {
+          lines.push(`unset: ${unsetKeys.join(', ')}`);
+        }
+        if (assessment.verification || status === 'ready') {
+          lines.push(`verification: ${assessment.summary}`);
+        }
+        if (next) {
+          lines.push(`next: ${next}`);
+        }
+        output.stdout(`${lines.join('\n')}\n`);
+      }
+
+      if (status !== 'ready') {
+        throw new ExitCodeError(1);
+      }
     });
 
   program
@@ -124,35 +346,16 @@ function buildProgram(output: CLIOutput): Command {
     .description('Open the HTML UI to edit a plugin config. The sole modification path.')
     .option('--spec <file>', 'Plugin spec JSON declaring the structured form to render')
     .action(async (plugin?: string, options?: { spec?: string }) => {
-      const spec = options?.spec
-        ? loadPluginSpec(resolve(options.spec)).form
-        : undefined;
-      const handle = launchUI(plugin, {
-        spec,
-        output,
-        open: !process.env.CC_UI_NO_OPEN,
-        timeoutMs: process.env.CC_UI_TIMEOUT_MS ? Number(process.env.CC_UI_TIMEOUT_MS) : undefined,
-      });
-      await handle.ready;
-      await handle.done;
+      await runLaunchUI(plugin, options?.spec, output);
     });
 
   program
     .command('run <plugin> [args...]')
-    .description(
-      'Run a CLI with the plugin\'s stored credentials injected as the environment ' +
-        'variables its spec declares. The values go to the child process only; nothing ' +
-        'is printed, nothing is written to the user\'s shell. The spec file declares ' +
-        'the command, the variable mapping and the required keys. Example: ' +
-        'config-center run --spec zentao.spec.json zentao bug --product=1'
-    )
+    .description('Run a spec command with stored credentials injected as env vars.')
     .requiredOption('--spec <file>', 'Plugin spec JSON declaring form, command and env mapping')
-    // The wrapped tool's own options (--product=1, --pick=id,title, …) belong to
-    // it, so unknown options pass through untouched and are only ever judged by
-    // the tool itself.
     .allowUnknownOption()
     .action(async (plugin: string, args: string[], options: { spec: string }) => {
-      const spec = await loadPluginSpec(resolve(options.spec));
+      const spec = loadPluginSpec(resolve(options.spec));
       if (spec.plugin !== plugin) {
         throw new PluginError(
           `The spec file "${options.spec}" stores its configuration under "${spec.plugin}", ` +
@@ -166,12 +369,26 @@ function buildProgram(output: CLIOutput): Command {
       }
     });
 
+  // Hidden backward-compatibility commands / aliases.
   program
-    .command('form <plugin>')
-    .description(
-      'Open the structured form a spec file declares and wait for the user to save. ' +
-        'Without --spec this is the generic key/value editor, same as edit.'
-    )
+    .command('show <plugin>', { hidden: true })
+    .description('Print all top-level keys redacted.')
+    .option('--json', 'Output pure JSON with redacted values')
+    .action(async (plugin: string, options?: { json?: boolean }) => {
+      await runGet(plugin, undefined, Boolean(options?.json), output);
+    });
+
+  program
+    .command('init [plugin]', { hidden: true })
+    .description('Bootstrap a plugin config directory and open the HTML UI.')
+    .option('--spec <file>', 'Plugin spec JSON declaring the structured form to render')
+    .action(async (plugin?: string, options?: { spec?: string }) => {
+      await runLaunchUI(plugin, options?.spec, output);
+    });
+
+  program
+    .command('form <plugin>', { hidden: true })
+    .description('Open the structured form a spec file declares and wait for the user to save.')
     .option('--spec <file>', 'Plugin spec JSON declaring the structured form to render')
     .action(async (plugin: string, options: { spec?: string }) => {
       const spec = options.spec ? loadPluginSpec(resolve(options.spec)) : undefined;
@@ -204,58 +421,46 @@ function buildProgram(output: CLIOutput): Command {
   return program;
 }
 
-/**
- * Redact any substring that looks like a cache path from a message.
- * Used as defense-in-depth for error output so the cache path never leaks
- * even if an upstream error message happens to include it.
- *
- * Two passes, because the root is configurable: matching `.cache/` covers the
- * default `~/.cache/agent-plugins/` shape, and scrubbing anything that starts at
- * the configured root covers an override such as a scratch directory, whose paths
- * contain no `.cache/` at all.
- */
-export function redactCachePath(message: string): string {
-  let safe = message.replace(/\S*\.cache[/\\]\S*/g, '<redacted>');
-  const root = resolve(cacheRoot());
-  safe = safe.replace(new RegExp(`${escapeRegExp(root)}\\S*`, 'g'), '<redacted>');
-  return safe;
-}
 
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
 
 /**
  * Entry point for programmatic invocation and tests.
  * Returns the exit code (0 on success, 1 on error) without calling process.exit.
- *
- * @param argv - User-provided arguments (e.g., ['get', 'demo', 'TOKEN']).
- * @param output - Optional I/O object for capturing output in tests.
  */
 export async function main(argv: string[], output: CLIOutput = defaultOutput): Promise<number> {
-  const program = buildProgram(output);
-  // exitOverride + configureOutput are applied to the program and all
-  // subcommands inside buildProgram.
+  const jsonMode = argv.includes('--json');
+  let commanderErr = '';
+  const program = buildProgram(output, jsonMode, (s) => {
+    commanderErr += s;
+  });
 
   try {
     await program.parseAsync(argv, { from: 'user' });
     return 0;
   } catch (err) {
+    if (err instanceof ExitCodeError) {
+      return err.exitCode;
+    }
     if (err instanceof ChildExitError) {
-      // The wrapped CLI already reported its own failure; exit with its code.
       return err.exitCode;
     }
     if (err instanceof CommanderError) {
-      // commander already printed its own error to stderr via output.stderr;
-      // just return the exit code. Help/version are also CommanderErrors but
-      // with exitCode 0.
-      return typeof err.exitCode === 'number' ? err.exitCode : 1;
+      const exitCode = typeof err.exitCode === 'number' ? err.exitCode : 1;
+      if (exitCode === 0) return 0;
+      if (jsonMode) {
+        const msg = (commanderErr || err.message).replace(/^error:\s*/i, '').trim();
+        output.stdout(`${JSON.stringify({ ok: false, code: 'INVALID_ARGS', error: redactCachePath(msg) })}\n`);
+      }
+      return exitCode;
     }
-    // Unknown error (e.g. PluginError from config-store): surface to stderr
-    // with any cache path redacted as defense-in-depth.
     const raw = String((err as Error)?.message ?? err);
     const safe = redactCachePath(raw);
-    output.stderr(`${safe}\n`);
+    const code = err instanceof PluginError ? err.code : 'ERROR';
+    if (jsonMode) {
+      output.stdout(`${JSON.stringify({ ok: false, code, error: safe })}\n`);
+    } else {
+      output.stderr(`${safe}\n`);
+    }
     return 1;
   }
 }

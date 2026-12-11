@@ -1,11 +1,12 @@
 # Audio Processing
 
-Use these recipes for audio tasks. Probe before choosing a command and verify the output afterward.
+Probe inputs with `ffprobe` before choosing stream copy vs. transcode, and verify outputs afterward.
 
-Extract audio from video:
+Extract audio from video (check `codec_name` first — `.m4a` copy requires AAC/ALAC):
 
 ```bash
 ffmpeg -hide_banner -i input.mp4 -vn -c:a copy audio.m4a
+ffmpeg -hide_banner -i input.mp4 -vn -c:a libmp3lame -b:a 192k audio.mp3
 ```
 
 Convert format:
@@ -40,7 +41,7 @@ printf "file '%s'\n" a.wav b.wav > concat.txt
 ffmpeg -hide_banner -f concat -safe 0 -i concat.txt -c copy merged.wav
 ```
 
-Mix multiple tracks:
+Mix multiple tracks (`normalize=0` preserves original gain instead of dividing by input count):
 
 ```bash
 ffmpeg -hide_banner -i voice.wav -i music.wav -filter_complex "[0:a][1:a]amix=inputs=2:duration=longest:normalize=0" mixed.wav

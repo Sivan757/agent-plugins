@@ -86,12 +86,11 @@ test('summarizeConfig shows fields the form declares as ordinary inputs', () => 
 });
 
 test('summarizeConfig masks a value the form says nothing about', () => {
-  // The property that keeps this safe: ticktick stores a session token and a
-  // client secret that its form never declares. Not being in the spec is never
-  // a reason to print.
+  // The property that keeps this safe: a config file can hold keys its form
+  // never declares. Not being in the spec is never a reason to print.
   const lines = summarizeConfig(
     {
-      host: 'api.ticktick.com',
+      host: 'api.example.com',
       password: 'EXAMPLE-PASSWORD-01',
       accessToken: 'EXAMPLE-ACCESS-TOKEN-1',
       clientSecret: 'EXAMPLE-CLIENT-SECRET-1',
@@ -99,7 +98,7 @@ test('summarizeConfig masks a value the form says nothing about', () => {
     { spec: specOf({ host: { type: 'text' }, password: { type: 'password' } }) },
   ).join('\n');
 
-  assert.match(lines, /^host=api\.ticktick\.com$/m);
+  assert.match(lines, /^host=api\.example\.com$/m);
   for (const undeclared of ['EXAMPLE-ACCESS-TOKEN-1', 'EXAMPLE-CLIENT-SECRET-1']) {
     assert.equal(lines.includes(undeclared), false, `leaked ${undeclared}`);
   }

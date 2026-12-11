@@ -9,10 +9,12 @@ body:
       label: Plugin name
       description: Which plugin is affected?
       options:
-        - aliyunlog
-        - ecommerce-expert
-        - mysql
-        - postgresql
+        - cn-official-document
+        - config-center
+        - consulting-advisor
+        - database
+        - ffmpeg
+        - magick
         - ticktick
         - other
     validations:

@@ -98,6 +98,11 @@ export interface Driver {
   readonly containerLabel: string;
   readonly defaultPort: number;
   /**
+   * Default table namespace when the engine separates connection database from
+   * table namespace (e.g. PostgreSQL's "public" schema).
+   */
+  readonly defaultContainer?: string;
+  /**
    * The database to open when the connection does not store one. Omitted by
    * engines that can connect without selecting a database.
    */
@@ -110,14 +115,21 @@ export interface Driver {
   healthCheck(): string;
 
   /** Extra actionable lines for an engine error — nearby ground truth. */
-  describeError(err: unknown, context: { connection: string; sql?: string }): string[];
+  describeError(
+    err: unknown,
+    context: { connection: string; sql?: string; secrets?: Array<string | undefined | null> },
+  ): string[];
 
   listDatabases(session: Session): Promise<string[]>;
   listColumns(session: Session, target: ContainerTarget): Promise<ColumnInfo[]>;
   findTable(session: Session, table: string): Promise<TableLocation[]>;
 
   listSchemas?(session: Session): Promise<string[]>;
-  searchColumns?(session: Session, pattern: string): Promise<ColumnLocation[]>;
+  searchColumns?(
+    session: Session,
+    pattern: string,
+    options?: { container?: string },
+  ): Promise<ColumnLocation[]>;
   relationships?(session: Session, target: ContainerTarget): Promise<TableRelationships>;
   profile?(session: Session, target: ContainerTarget): Promise<TableProfile>;
 }
@@ -146,6 +158,14 @@ export function effectiveDatabase(driver: Driver, conn: ConnectionConfig): strin
  * or the connection's default — and when none of those applies, say what to do
  * instead of sending an unqualified name to the server.
  */
+/** Best-effort table extraction from SQL for actionable error hints. */
+export function extractTableFromSql(sql?: string): string | undefined {
+  if (!sql) return undefined;
+  const match = sql.match(/\b(?:FROM|INTO|UPDATE|JOIN)\s+([`"\w.]+)/i);
+  if (!match) return undefined;
+  return match[1].replace(/[`"]/g, '');
+}
+
 export function resolveContainer(
   driver: Driver,
   conn: ConnectionConfig,
@@ -153,8 +173,17 @@ export function resolveContainer(
 ): { container: string; table: string } {
   if (target.container) return { container: target.container, table: target.table };
   if (target.table.includes('.')) {
-    const [container, table] = target.table.split('.');
-    return { container, table };
+    const parts = target.table.split('.');
+    if (parts.length === 2 && parts[0] && parts[1]) {
+      return { container: parts[0], table: parts[1] };
+    }
+    throw new Error(
+      `Invalid table reference "${target.table}". Expected "<table>" or "${driver.containerLabel}.<table>".`,
+    );
+  }
+
+  if (driver.defaultContainer) {
+    return { container: driver.defaultContainer, table: target.table };
   }
 
   const fallback = effectiveDatabase(driver, conn);

@@ -159,10 +159,9 @@ export interface SummarizeConfigOptions {
  *   which is the fact that exposes a truncated paste;
  * - the form declares it as any other input type — printed, because the form
  *   presents it in the clear and therefore already treats it as not secret;
- * - the form says nothing about it — masked whole. Configuration can hold
- *   credentials no form field covers (`ticktick` keeps a session token and a
- *   client secret beside the username and password its form declares), so an
- *   unknown key is never a reason to print.
+ * - the form says nothing about it — masked whole. A config file can hold keys
+ *   no form field covers: written by an older version, by the tool itself, or
+ *   by hand. Not being in the spec is never a reason to print.
  *
  * There is no list of secret *names* behind this. Every previous attempt at one
  * had the same failure mode — a field added to a schema without being added to

@@ -8,7 +8,19 @@ import test from 'node:test';
 import { CONFIG_UI } from './config-ui.js';
 import { mysqlDriver } from './drivers/mysql.js';
 import { postgresqlDriver } from './drivers/postgresql.js';
-import { effectiveDatabase, resolveContainer, type ConnectionConfig } from './drivers/types.js';
+import {
+  effectiveDatabase,
+  resolveContainer,
+  type ConnectionConfig,
+  type Session,
+  type StatementResult,
+} from './drivers/types.js';
+import {
+  extraContextForError,
+  fetchColumnsOrDiagnose,
+  formatErrorOutput,
+  inspectTableData,
+} from './helpers.js';
 
 const cli = join(process.cwd(), 'src/database.ts');
 const tsx = join(process.cwd(), '../../node_modules/tsx/dist/cli.mjs');
@@ -35,7 +47,7 @@ async function writePluginConfig(cache: string, plugin: string, config: unknown)
  * Runs the CLI against a scratch cache. `AGENT_PLUGINS_CACHE_DIR` is the
  * isolation switch the store honours; HOME deliberately is not.
  */
-function runCli(cache: string, args: string[]) {
+function runCli(cache: string, args: string[], input?: string) {
   return spawnSync(process.execPath, [tsx, cli, ...args], {
     cwd: process.cwd(),
     env: {
@@ -44,6 +56,7 @@ function runCli(cache: string, args: string[]) {
       AGENT_PLUGINS_NO_BROWSER: '1',
       AGENT_PLUGINS_UI_TIMEOUT_MS: '1500',
     },
+    input,
     encoding: 'utf8',
   });
 }
@@ -352,4 +365,331 @@ test('the config form still asks for what a connection cannot work without', () 
   assert.equal(validate({ connections: {} }), true);
   assert.equal(validate({ connections: { c: { type: 'mysql', user: 'u' } } }), true);
   assert.equal(validate({ connections: { c: { host: 'h', user: 'u' } } }), true);
+});
+
+// ── Upgraded CLI, PostgreSQL parity, and error-path tests ────────────────────
+
+function mockSession(
+  conn: ConnectionConfig,
+  handler: (sql: string, params?: unknown[]) => StatementResult | Promise<StatementResult>,
+): Session {
+  return {
+    connection: conn,
+    async query(sql: string, params?: unknown[]) {
+      return await handler(sql, params);
+    },
+    async close() {},
+  };
+}
+
+test('PostgreSQL schema.table resolution uses defaultContainer public and splits dotted names', async () => {
+  const pgConn: ConnectionConfig = { type: 'postgresql', host: 'h', user: 'u', password: 'p', database: 'reporting' };
+  assert.deepEqual(resolveContainer(postgresqlDriver, pgConn, { table: 'events' }), {
+    container: 'public',
+    table: 'events',
+  });
+  assert.deepEqual(resolveContainer(postgresqlDriver, pgConn, { table: 'analytics.events' }), {
+    container: 'analytics',
+    table: 'events',
+  });
+
+  const calls: Array<{ sql: string; params?: unknown[] }> = [];
+  const session = mockSession(pgConn, (sql, params) => {
+    calls.push({ sql, params });
+    return { kind: 'rows', rows: [{ column_name: 'id', data_type: 'integer', is_nullable: 'NO' }] };
+  });
+  const cols = await postgresqlDriver.listColumns(session, { table: 'analytics.events' });
+  assert.deepEqual(cols, [{ name: 'id', type: 'integer', nullable: false }]);
+  assert.deepEqual(calls[0].params, ['analytics', 'events']);
+});
+
+test('PostgreSQL supports search-columns, relationships, and profile', async () => {
+  for (const cap of ['schemas', 'search-columns', 'relationships', 'profile'] as const) {
+    assert.equal(postgresqlDriver.capabilities.has(cap), true, `missing capability ${cap}`);
+  }
+
+  const pgConn: ConnectionConfig = { type: 'postgresql', host: 'h', user: 'u', password: 'p', database: 'reporting' };
+  const session = mockSession(pgConn, (sql, params) => {
+    if (sql.includes('column_name ILIKE')) {
+      return {
+        kind: 'rows',
+        rows: [{ table_schema: 'analytics', table_name: 'orders', column_name: 'total_price', data_type: 'numeric' }],
+      };
+    }
+    if (sql.includes('referenced_table_schema')) {
+      return {
+        kind: 'rows',
+        rows: [
+          {
+            column_name: 'user_id',
+            referenced_table_schema: 'public',
+            referenced_table_name: 'users',
+            referenced_column_name: 'id',
+          },
+        ],
+      };
+    }
+    if (sql.includes('ccu.table_schema = $1')) {
+      return {
+        kind: 'rows',
+        rows: [{ table_schema: 'public', table_name: 'order_items', column_name: 'order_id', referenced_column_name: 'id' }],
+      };
+    }
+    if (sql.includes("LIKE '%\\_id'")) {
+      return { kind: 'rows', rows: [{ column_name: 'user_id' }] };
+    }
+    if (sql.includes('pg_class c')) {
+      return { kind: 'rows', rows: [{ estimated_rows: -1 }] };
+    }
+    if (sql.includes("data_type IN ('date'")) {
+      return { kind: 'rows', rows: [{ column_name: 'created_at' }] };
+    }
+    if (sql.includes('MIN(')) {
+      return { kind: 'rows', rows: [{ c0_min: '2025-01-01', c0_max: '2025-12-31' }] };
+    }
+    assert.fail(`Unexpected SQL: ${sql} (${JSON.stringify(params)})`);
+  });
+
+  const matches = await postgresqlDriver.searchColumns!(session, '%price%');
+  assert.deepEqual(matches, [
+    { container: 'analytics', table: 'orders', column: 'total_price', type: 'numeric' },
+  ]);
+
+  const rels = await postgresqlDriver.relationships!(session, { table: 'analytics.orders' });
+  assert.equal(rels.container, 'analytics');
+  assert.deepEqual(rels.outgoing, ['orders.user_id → public.users.id']);
+  assert.deepEqual(rels.incoming, ['public.order_items.order_id → orders.id']);
+  assert.deepEqual(rels.joinCandidates, ['user_id']);
+
+  const prof = await postgresqlDriver.profile!(session, { table: 'analytics.orders' });
+  assert.equal(prof.estimatedRows, null);
+  assert.deepEqual(prof.dateRanges, [{ column: 'created_at', min: '2025-01-01', max: '2025-12-31' }]);
+});
+
+test('PostgreSQL describeError detects 42703 column errors without misclassifying as missing table', () => {
+  const err = Object.assign(new Error('column "bad_col" does not exist'), { code: '42703' });
+  const lines = postgresqlDriver.describeError(err, {
+    connection: 'reporting',
+    sql: 'SELECT bad_col FROM analytics.orders',
+  });
+  const joined = lines.join('\n');
+  assert.match(joined, /database columns reporting analytics\.orders/);
+  assert.match(joined, /database search-columns reporting %bad_col%/);
+  assert.doesNotMatch(joined, /find-table/);
+
+  const relErr = Object.assign(new Error('relation "orders" does not exist'), { code: '42P01' });
+  const relLines = postgresqlDriver.describeError(relErr, { connection: 'reporting' }).join('\n');
+  assert.match(relLines, /database find-table reporting orders/);
+});
+
+test('secret scrubbing redacts configured passwords on all driver and CLI error paths', async () => {
+  const secret = 'EXAMPLE_PLACEHOLDER_SECRET_99';
+  const err = new Error(`password authentication failed for user "pg" with token ${secret}`);
+
+  for (const driver of [mysqlDriver, postgresqlDriver]) {
+    const lines = formatErrorOutput(driver, err, { connection: 'prod', password: secret });
+    const output = lines.join('\n');
+    assert.doesNotMatch(output, /EXAMPLE_PLACEHOLDER_SECRET_99/);
+    assert.match(output, /\[REDACTED\]/);
+  }
+
+  await withScratchCache(async (cache) => {
+    await writePluginConfig(cache, 'database', {
+      connections: {
+        orders: { ...MYSQL_CONNECTION, password: secret },
+      },
+    });
+    const tested = runCli(cache, ['test', 'orders']);
+    assert.notEqual(tested.status, 0);
+    assert.doesNotMatch(tested.stdout + tested.stderr, /EXAMPLE_PLACEHOLDER_SECRET_99/);
+  });
+});
+
+test('driver error output redacts echoed one-to-three-character passwords', () => {
+  for (const secret of ['x', 'xy', 'xyz', 'R', 'ED']) {
+    const err = new Error(`authentication failed; submitted password: ${secret}`);
+    for (const driver of [mysqlDriver, postgresqlDriver]) {
+      const lines = formatErrorOutput(driver, err, { connection: 'prod', password: secret });
+      assert.equal(lines[0], 'Error: authentication failed; submitted password: [REDACTED]');
+      assert.deepEqual(lines, ['Error: authentication failed; submitted password: [REDACTED]']);
+    }
+  }
+});
+
+test('inspectTableData and fetchColumnsOrDiagnose combine metadata and diagnose missing tables', async () => {
+  const pgConn: ConnectionConfig = { type: 'postgresql', host: 'h', user: 'u', password: 'p', database: 'reporting' };
+  const presentSession = mockSession(pgConn, (sql) => {
+    if (sql.includes('FROM information_schema.columns') && sql.includes('ordinal_position')) {
+      return { kind: 'rows', rows: [{ column_name: 'id', data_type: 'integer', is_nullable: 'NO' }] };
+    }
+    if (sql.includes('pg_class c')) return { kind: 'rows', rows: [{ estimated_rows: 42 }] };
+    return { kind: 'rows', rows: [] };
+  });
+
+  const inspected = await inspectTableData(postgresqlDriver, presentSession, 'reporting', 'analytics.orders');
+  assert.equal(inspected.ok, true);
+  if (inspected.ok) {
+    assert.equal(inspected.inspection.container, 'analytics');
+    assert.equal(inspected.inspection.table, 'orders');
+    assert.equal(inspected.inspection.estimatedRows, 42);
+    assert.equal(inspected.inspection.columns[0].name, 'id');
+  }
+
+  const missingSession = mockSession(pgConn, (sql) => {
+    if (sql.includes('FROM information_schema.tables')) {
+      return { kind: 'rows', rows: [{ table_schema: 'public', table_name: 'orders', estimated_rows: 10 }] };
+    }
+    return { kind: 'rows', rows: [] };
+  });
+  const missing = await fetchColumnsOrDiagnose(postgresqlDriver, missingSession, 'reporting', { table: 'order' });
+  assert.equal(missing.ok, false);
+  if (!missing.ok) {
+    assert.match(missing.errorLines.join('\n'), /not found or has no columns/);
+    assert.match(missing.errorLines.join('\n'), /Matching tables: public\.orders/);
+  }
+
+  const colErr = Object.assign(new Error('column "bad" does not exist'), { code: '42703' });
+  const extra = await extraContextForError(postgresqlDriver, presentSession, colErr, 'SELECT bad FROM analytics.orders');
+  assert.deepEqual(extra, ['Available columns in analytics.orders: id']);
+});
+
+test('list --json, test --json, and discovery command --json flags work cleanly', async () => {
+  await withScratchCache(async (cache) => {
+    await writePluginConfig(cache, 'database', {
+      connections: { orders: MYSQL_CONNECTION, reporting: PG_CONNECTION },
+    });
+
+    const listRes = runCli(cache, ['list', '--json']);
+    assert.equal(listRes.status, 0, listRes.stderr);
+    const listJson = JSON.parse(listRes.stdout) as { connections: Array<Record<string, unknown>> };
+    assert.equal(listJson.connections.length, 2);
+    assert.equal(listJson.connections[0].password, undefined);
+
+    const testRes = runCli(cache, ['test', '--json']);
+    assert.notEqual(testRes.status, 0);
+    const testJson = JSON.parse(testRes.stdout) as { results: Array<{ ok: boolean }> };
+    assert.equal(testJson.results.length, 2);
+    assert.equal(testJson.results.every((r) => r.ok === false), true);
+
+    for (const cmd of [
+      'databases',
+      'schemas',
+      'columns',
+      'find-table',
+      'search-columns',
+      'relationships',
+      'profile',
+      'inspect-table',
+      'query',
+    ]) {
+      const help = runCli(cache, [cmd, '--help']);
+      assert.equal(help.status, 0, cmd);
+      assert.match(help.stdout, /--json/, cmd);
+    }
+    const scHelp = runCli(cache, ['search-columns', '--help']);
+    assert.match(scHelp.stdout, /--database <database>/);
+  });
+});
+
+test('query defaults to compact format and supports --file and stdin (-)', async () => {
+  await withScratchCache(async (cache) => {
+    await writePluginConfig(cache, 'database', { connections: { orders: MYSQL_CONNECTION } });
+
+    const qHelp = runCli(cache, ['query', '--help']);
+    assert.match(qHelp.stdout, /default:\s+"compact"/);
+
+    const sqlDir = dirname(join(cache, 'x'));
+    const writeSqlFile = join(sqlDir, 'write.sql');
+    const readSqlFile = join(sqlDir, 'read.sql');
+    await writeFile(writeSqlFile, 'DELETE FROM orders WHERE id = 1', 'utf8');
+    await writeFile(readSqlFile, 'SELECT 1', 'utf8');
+
+    const fileBlocked = runCli(cache, ['query', 'orders', '--file', writeSqlFile]);
+    assert.notEqual(fileBlocked.status, 0);
+    assert.match(fileBlocked.stderr, /Refusing write statement/);
+
+    const stdinBlocked = runCli(cache, ['query', 'orders', '-'], 'UPDATE orders SET status = 1');
+    assert.notEqual(stdinBlocked.status, 0);
+    assert.match(stdinBlocked.stderr, /Refusing write statement/);
+
+    const fileRead = runCli(cache, ['query', 'orders', '--file', readSqlFile]);
+    assert.doesNotMatch(fileRead.stderr, /Refusing write statement/);
+    assert.match(fileRead.stderr, /ECONNREFUSED/);
+
+    const stdinRead = runCli(cache, ['query', 'orders', '-'], 'SELECT 1');
+    assert.doesNotMatch(stdinRead.stderr, /Refusing write statement/);
+    assert.match(stdinRead.stderr, /ECONNREFUSED/);
+
+    const bothArgs = runCli(cache, ['query', 'orders', 'SELECT 1', '--file', readSqlFile]);
+    assert.notEqual(bothArgs.status, 0);
+    assert.match(bothArgs.stderr, /not both/);
+  });
+});
+
+test('init is removed and setup is hidden from top-level help', async () => {
+  await withScratchCache(async (cache) => {
+    const topHelp = runCli(cache, ['--help']);
+    assert.equal(topHelp.status, 0);
+    assert.doesNotMatch(topHelp.stdout, /\binit\b/);
+    assert.doesNotMatch(topHelp.stdout, /\n\s+setup\s/);
+    assert.match(topHelp.stdout, /inspect-table/);
+  });
+});
+
+test('unconfigured list/query fail fast without opening browser, and corrupt config prints no stack trace', async () => {
+  await withScratchCache(async (cache) => {
+    const unconfiguredList = runCli(cache, ['list']);
+    assert.notEqual(unconfiguredList.status, 0);
+    assert.doesNotMatch(unconfiguredList.stderr, /Open the config UI/);
+    assert.match(unconfiguredList.stderr, /No database connections configured yet/);
+
+    const cleanErr = (s: string) => s.replace(/^.*(?:UNDICI-EHPA|trace-warnings).*$\n?/gm, '').trim();
+    const unconfiguredJson = runCli(cache, ['list', '--json']);
+    assert.notEqual(unconfiguredJson.status, 0);
+    assert.equal(cleanErr(unconfiguredJson.stderr), '');
+    const parsedUnconf = JSON.parse(unconfiguredJson.stdout);
+    assert.equal(parsedUnconf.ok, false);
+    assert.equal(parsedUnconf.code, 'CONFIG_MISSING');
+
+    await mkdir(join(cache, 'database'), { recursive: true });
+    await writeFile(join(cache, 'database', 'config.json'), '{bad json', 'utf8');
+    const corrupt = runCli(cache, ['list']);
+    assert.notEqual(corrupt.status, 0);
+    assert.doesNotMatch(cleanErr(corrupt.stderr), /\s+at\s+/);
+    assert.match(cleanErr(corrupt.stderr), /invalid JSON/i);
+  });
+});
+
+test('--json error contract, unknown subcommands, param validation, and config path hiding', async () => {
+  await withScratchCache(async (cache) => {
+    await writePluginConfig(cache, 'database', { connections: { orders: MYSQL_CONNECTION } });
+
+    const unknownSub = runCli(cache, ['bogus']);
+    assert.notEqual(unknownSub.status, 0);
+    assert.match(unknownSub.stderr, /unknown command/i);
+    assert.doesNotMatch(unknownSub.stderr, /Missing SQL statement/);
+
+    const cleanErr = (s: string) => s.replace(/^.*(?:UNDICI-EHPA|trace-warnings).*$\n?/gm, '').trim();
+    const badJsonWrite = runCli(cache, ['query', 'orders', 'DELETE FROM orders', '--json']);
+    assert.notEqual(badJsonWrite.status, 0);
+    assert.equal(cleanErr(badJsonWrite.stderr), '');
+    const parsedWrite = JSON.parse(badJsonWrite.stdout);
+    assert.equal(parsedWrite.ok, false);
+    assert.equal(parsedWrite.code, 'WRITE_REFUSED');
+
+    const badJsonParams = runCli(cache, ['query', 'orders', 'SELECT ?', '--params', '{"a":1}', '--json']);
+    assert.notEqual(badJsonParams.status, 0);
+    assert.equal(cleanErr(badJsonParams.stderr), '');
+    assert.equal(JSON.parse(badJsonParams.stdout).code, 'INVALID_PARAMS');
+
+    const badJsonFlag = runCli(cache, ['query', 'orders', 'SELECT 1', '--bogus', '--json']);
+    assert.notEqual(badJsonFlag.status, 0);
+    assert.equal(cleanErr(badJsonFlag.stderr), '');
+    assert.equal(JSON.parse(badJsonFlag.stdout).code, 'INVALID_ARGS');
+
+    const cfgOut = runCli(cache, ['config']);
+    assert.equal(cfgOut.status, 0, cfgOut.stderr);
+    assert.doesNotMatch(cfgOut.stdout, /configPath=/);
+    assert.doesNotMatch(cfgOut.stdout, /\.cache/);
+  });
 });

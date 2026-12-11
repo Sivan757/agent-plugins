@@ -1,11 +1,11 @@
 # Video Processing
 
-Use these recipes for video tasks. Probe before choosing a command and verify the output afterward.
+Probe inputs with `ffprobe` first and verify outputs afterward. For audio extraction see [audio.md](audio.md); for frame/cover extraction see [image.md](image.md).
 
 Compress for web-compatible MP4:
 
 ```bash
-ffmpeg -hide_banner -i input.mp4 -map 0:v:0 -map 0:a? -c:v libx264 -crf 23 -preset medium -c:a aac -b:a 128k -movflags +faststart output.mp4
+ffmpeg -hide_banner -i input.mp4 -map 0:v:0 -map 0:a? -c:v libx264 -crf 23 -preset medium -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart output.mp4
 ```
 
 Transcode video codec while preserving optional audio:
@@ -20,36 +20,18 @@ Remux without re-encoding:
 ffmpeg -hide_banner -i input.mkv -map 0 -c copy output.mp4
 ```
 
-Trim or clip:
+Trim or clip (fast keyframe copy vs. frame-accurate re-encode):
 
 ```bash
 ffmpeg -hide_banner -ss 00:00:10 -to 00:00:30 -i input.mp4 -map 0 -c copy clip.mp4
 ffmpeg -hide_banner -i input.mp4 -ss 00:00:10 -to 00:00:30 -map 0:v:0 -map 0:a? -c:v libx264 -c:a aac precise-clip.mp4
 ```
 
-Scale and preserve aspect ratio:
+Scale (even dimensions via `-2`) and crop:
 
 ```bash
 ffmpeg -hide_banner -i input.mp4 -vf "scale=1280:-2" -c:v libx264 -crf 23 -c:a copy output.mp4
-```
-
-Crop:
-
-```bash
 ffmpeg -hide_banner -i input.mp4 -vf "crop=1080:1080:420:0" -c:v libx264 -crf 23 -c:a copy output.mp4
-```
-
-Extract frames:
-
-```bash
-mkdir -p frames
-ffmpeg -hide_banner -i input.mp4 -vf "fps=1" frames/frame-%04d.jpg
-```
-
-Generate a cover image:
-
-```bash
-ffmpeg -hide_banner -ss 00:00:03 -i input.mp4 -frames:v 1 -q:v 2 cover.jpg
 ```
 
 Add watermark:
@@ -58,16 +40,12 @@ Add watermark:
 ffmpeg -hide_banner -i input.mp4 -i watermark.png -filter_complex "overlay=W-w-24:H-h-24" -c:v libx264 -crf 23 -c:a copy output.mp4
 ```
 
-Concatenate matching files with the concat demuxer:
+Concatenate matching files (concat demuxer) vs. mismatched files (re-encode):
 
 ```bash
 printf "file '%s'\n" part1.mp4 part2.mp4 > concat.txt
 ffmpeg -hide_banner -f concat -safe 0 -i concat.txt -c copy merged.mp4
-```
 
-Concatenate mismatched files by re-encoding:
-
-```bash
 ffmpeg -hide_banner -i part1.mp4 -i part2.mp4 -filter_complex "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v][a]" -map "[v]" -map "[a]" -c:v libx264 -c:a aac merged.mp4
 ```
 
@@ -82,13 +60,6 @@ Remove audio:
 
 ```bash
 ffmpeg -hide_banner -i input.mp4 -map 0:v:0 -c:v copy -an silent.mp4
-```
-
-Extract audio from video:
-
-```bash
-ffmpeg -hide_banner -i input.mp4 -vn -c:a copy audio.m4a
-ffmpeg -hide_banner -i input.mp4 -vn -c:a libmp3lame -b:a 192k audio.mp3
 ```
 
 View or edit metadata:

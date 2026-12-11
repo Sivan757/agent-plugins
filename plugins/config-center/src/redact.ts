@@ -201,3 +201,34 @@ export function fingerprintAll(values: Array<string | undefined>): string | unde
   if (parts.join('').length < FINGERPRINT_MIN_LENGTH) return undefined;
   return fingerprintOf(parts.join('\u0000'));
 }
+
+/**
+ * Scrub configured secret values from arbitrary text (such as upstream error
+ * messages) before it reaches logs, terminal output, or an agent's context.
+ *
+ * Every nonempty configured secret is hidden, including short and whitespace-only
+ * values. A single longest-first replacement preserves generated redaction markers
+ * and keeps repeated scrubbing safe.
+ */
+export function scrubSecrets(
+  text: string,
+  secrets: Array<string | undefined | null>,
+): string {
+  if (!text) return text;
+
+  const candidates = Array.from(
+    new Set(
+      secrets.filter(
+        (value): value is string =>
+          typeof value === 'string' && value.length > 0,
+      ),
+    ),
+  );
+
+  if (candidates.length === 0) return text;
+
+  const marker = '[REDACTED]';
+  const literals = Array.from(new Set([...candidates, marker])).sort((a, b) => b.length - a.length);
+  const pattern = literals.map((value) => value.replace(/[.*+?^$()|[\]{}\\]/g, '\\$&')).join('|');
+  return text.replace(new RegExp(pattern, 'g'), () => marker);
+}

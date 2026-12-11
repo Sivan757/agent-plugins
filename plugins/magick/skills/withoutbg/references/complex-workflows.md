@@ -1,208 +1,40 @@
 # Complex Workflows
 
-Use this guide for multi-image, ecommerce, apparel, product, social, or production cutout tasks. The goal is not just to run `withoutbg`; it is to produce auditable transparent assets.
-
-## Task Decomposition
-
-Start with an Issue Tree / MECE breakdown, then map it to a pipeline.
-
-```text
-1. Deliverable
-   - transparent, flattened, or both
-   - PNG/WebP/JPEG
-   - final canvas size, padding, crop, trim, and naming
-   - QA preview requirements
-
-2. Input set
-   - local folders, individual files, URLs, archives
-   - formats, dimensions, color spaces, EXIF orientation
-   - existing alpha or masks
-   - product type, person/apparel/sticker/logo/text
-
-3. Foreground difficulty
-   - hard edges, hair, fur, glass, shadows, white-on-white, low contrast
-   - thin strokes, flags, small text, distressed print textures
-   - foreground elements that must not become semi-transparent
-
-4. Processing strategy
-   - local open-source withoutbg
-   - withoutBG Pro API if credentials and quality requirement justify it
-   - compare against another model only when requested or when QA fails
-
-5. Post-processing
-   - trim, pad, center, resize, defringe, flatten, compose background
-   - preserve or remove shadows
-   - export derivatives
-
-6. Validation
-   - alpha-channel checks
-   - checker/white/dark previews
-   - contact sheets
-   - hard-case manual review
-```
-
-## Pipeline DAG
-
-Represent complex work as a pipeline, not as one command:
-
-```text
-collect inputs
-  -> normalize local copies
-  -> run withoutbg
-  -> verify alpha mechanically
-  -> create visual previews
-  -> inspect hard cases
-  -> post-process final assets
-  -> package outputs and logs
-```
-
-For repeatable work, keep these folders separate:
-
-```text
-work/
-  inputs/       downloaded originals or copies
-  normalized/   model-ready local PNG/JPEG inputs
-  cutouts/      raw withoutbg transparent outputs
-  final/        post-processed deliverables
-  preview/      checker/white/dark/contact-sheet QA images
-  logs/         command logs and alpha checks
-```
-
 ## Strategy Selection
 
-Use local open-source mode when:
-
-- Privacy, cost, or offline repeatability matters.
-- The user wants a local test or a free batch run.
-- The image set is large enough that loading the model once is valuable.
-
-Use API mode when:
-
-- The user explicitly asks for withoutBG Pro or best quality.
-- The user provides `WITHOUTBG_API_KEY` or says to use stored credentials.
-- The output is production-critical and local mode fails on key edge cases.
-
-Use a comparison run when:
-
-- The user asks to compare `withoutbg` with `rembg`, Photoshop, or another cutout approach.
-- The inputs include difficult classes like transparent objects, hair, distressed print graphics, or foreground text.
-- Automated alpha checks pass but visual previews show lost detail.
+- **Local open-source**: default for privacy, zero cost, offline repeatability, and large batches (model loads once via `--batch` or Python).
+- **API mode (`--use-api`)**: only when the user supplies `WITHOUTBG_API_KEY` or explicitly requests Pro quality for hard production cases.
+- **Separate work dirs**: keep `inputs/`, `normalized/`, `cutouts/`, `final/`, `preview/`, and `logs/` separate so re-runs never clobber sources.
 
 ## Ecommerce Product Flow
 
-1. Copy or download all sources into `inputs/`.
-2. Normalize to model-safe local files:
+1. Normalize mixed sources to sRGB PNG:
+   ```bash
+   for f in inputs/*; do
+     stem=$(basename "$f"); stem=${stem%.*}
+     magick "$f" -auto-orient -colorspace sRGB "normalized/${stem}.png"
+   done
+   ```
+2. Batch-run `withoutbg normalized/ --batch --output-dir cutouts --format png --verbose 2>&1 | tee logs/withoutbg.log`.
+3. Check alpha min/max and generate checkerboard/white QA previews using [alpha QA loop](../../magick/references/complex-workflows.md#alpha-and-composition-preview-loop) + contact sheet:
+   ```bash
+   magick montage preview/*-checker.png -geometry 260x260+10+10 -tile 4x preview/contact-sheet.png
+   ```
+4. Post-process only after preview review (e.g., trim and center on a 2000x2000 canvas with 8% padding):
+   ```bash
+   for f in cutouts/*.png; do
+     magick "$f" -trim +repage -resize 1800x1800\> -background none -gravity center -extent 2000x2000 "final/$(basename "$f" .png)-2000.png"
+   done
+   ```
 
-```bash
-for f in inputs/*; do
-  base=$(basename "$f")
-  stem=${base%.*}
-  magick "$f" -auto-orient -colorspace sRGB "normalized/${stem}.png"
-done
-```
+## Apparel, Stickers & Hard Cases
 
-3. Run local batch:
+- **Apparel/mockups**: remove only the surrounding photo background; never use background removal to reverse-extract a print from a flattened mockup when the original print PNG exists. Inspect sleeves, hairline, hands, and logos on white, black, and checkerboard.
+- **White-background stickers/graphics**: semantic models often delete intentional white foreground ink (balls, stars, text) or make distressed textures semi-transparent. Use deterministic `magick` thresholding/chroma-key instead, or diagnose internal holes with a contrast-stretched alpha mask:
+  ```bash
+  magick cutout.png -alpha extract -auto-level alpha-mask-contrast.png
+  ```
 
-```bash
-withoutbg normalized/ --batch --output-dir cutouts --format png --verbose 2>&1 | tee logs/withoutbg.log
-```
+## Comparison Tests & Reporting
 
-4. Verify alpha:
-
-```bash
-for f in cutouts/*.png; do
-  min=$(magick "$f" -alpha extract -format '%[fx:minima]' info:)
-  max=$(magick "$f" -alpha extract -format '%[fx:maxima]' info:)
-  echo "$(basename "$f") alpha_min=$min alpha_max=$max"
-done | tee logs/alpha-check.txt
-```
-
-5. Generate previews:
-
-```bash
-mkdir -p preview
-for f in cutouts/*.png; do
-  base=$(basename "$f" .png)
-  read w h < <(magick identify -format '%w %h' "$f")
-  magick -size ${w}x${h} pattern:checkerboard "$f" -compose over -composite "preview/${base}-checker.png"
-  magick "$f" -background white -alpha remove -alpha off "preview/${base}-white.jpg"
-done
-magick montage preview/*-checker.png -geometry 260x260+10+10 -tile 4x preview/contact-sheet.png
-```
-
-6. Post-process only after preview review. Example final square product canvas:
-
-```bash
-mkdir -p final
-for f in cutouts/*.png; do
-  base=$(basename "$f" .png)
-  magick "$f" -trim +repage -resize 1800x1800\> \
-    -background none -gravity center -extent 2000x2000 \
-    "final/${base}-2000.png"
-done
-```
-
-## Apparel and Mockup Flow
-
-For apparel photos or POD mockups, decide what should be removed:
-
-- Remove only the surrounding photo background when the shirt/person should remain.
-- Do not use background removal to extract a print from a flattened mockup unless the user explicitly asks for an approximate extraction.
-- Preserve the original print PNG or source design when available; it is usually cleaner than reverse-extracting from a photo.
-
-Recommended QA checks:
-
-- Inspect sleeves, hairline, neck, hands, and shirt folds.
-- Preview on white, black, and checkerboard backgrounds.
-- Confirm logos and distressed textures did not become unintentionally transparent.
-
-## Sticker and Graphic Flow
-
-Sticker-style graphics often have white backgrounds and intentional white foreground ink. Model-based removal can delete foreground white by mistake.
-
-Use this decision path:
-
-1. If the image has a flat white background and foreground does not use white, deterministic ImageMagick thresholding may be better.
-2. If foreground includes white text, balls, stars, flags, or texture, compare `withoutbg` with another method and inspect alpha.
-3. If model output makes internal art semi-transparent, do not accept it without manual or alternate-model review.
-
-Create an alpha heatmap for diagnosing internal transparency:
-
-```bash
-magick cutout.png -alpha extract alpha-mask.png
-magick alpha-mask.png -auto-level alpha-mask-contrast.png
-```
-
-## Comparison Tests
-
-When comparing withoutbg against another tool, keep inputs identical:
-
-```text
-inputs/      originals
-normalized/  one normalized copy per source
-withoutbg/   withoutbg outputs
-other/       comparison outputs
-preview/     side-by-side contact sheets
-logs/        alpha checks and commands
-```
-
-For each output, verify:
-
-- Same input dimensions unless the tool intentionally changes them.
-- `channels=srgba` or equivalent alpha.
-- `alpha_min=0` and `alpha_max` near `1`.
-- Visual edge quality on checkerboard.
-- Missing foreground details, haloing, gray fringe, or internal semi-transparency.
-
-## Reporting Results
-
-Report the highest-signal facts:
-
-- Output directories.
-- Model/mode used: local open-source or API.
-- Number of images processed and number with valid alpha.
-- Any download workaround used, such as `HF_HUB_DISABLE_XET=1` or explicit ONNX paths.
-- Hard cases that need manual review.
-- Preview image path when generated.
-
-Avoid claiming "perfect" cutouts from mechanical alpha checks alone. Alpha checks prove transparency exists; visual QA decides whether the mask is good enough.
+Keep `normalized/` identical across tools (`withoutbg/` vs. `other/`), verify identical dimensions, `channels=srgba`, `alpha_min=0`, and inspect edge haloing/missing details on checkerboard before claiming success. Report output paths, local vs. API mode, counts passing alpha QA, any `HF_HUB_DISABLE_XET=1` / ONNX override used, and hard cases needing manual review.
