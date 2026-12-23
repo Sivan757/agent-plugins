@@ -257,12 +257,23 @@ async function readConfigRaw<T extends Record<string, unknown>>(
   name: string
 ): Promise<T | null> {
   const path = configPath(name);
+  let raw: string;
   try {
-    const raw = await readFile(path, 'utf-8');
-    return JSON.parse(raw) as T;
+    raw = await readFile(path, 'utf-8');
   } catch (e: any) {
     if (e.code === 'ENOENT') return null;
-    throw new PluginError('Failed to parse config', 'CONFIG_INVALID');
+    throw new PluginError(`Failed to read ${path}: ${e.message}`, 'CONFIG_INVALID');
+  }
+  // An empty file holds nothing, so a merge has nothing to merge over.
+  if (raw.trim() === '') return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch (e: any) {
+    throw new PluginError(
+      `Failed to parse ${path}: ${e.message}\n` +
+        `Fix the JSON, or move the file away to start from an empty configuration.`,
+      'CONFIG_INVALID',
+    );
   }
 }
 
@@ -275,12 +286,29 @@ export async function loadConfig<T extends Record<string, unknown>>(
   // Repairs a config written before permissions were enforced.
   tightenStoredConfig(name);
 
+  let raw: string;
   try {
-    const raw = await readFile(path, 'utf-8');
-    return JSON.parse(raw) as T;
+    raw = await readFile(path, 'utf-8');
   } catch (e: any) {
     if (e.code === 'ENOENT') return null;
-    throw new PluginError('Failed to parse config', 'CONFIG_INVALID');
+    throw new PluginError(`Failed to read configuration from ${path}: ${e.message}`, 'CONFIG_INVALID');
+  }
+
+  // An empty file holds nothing to lose, so it is the same as no file: that is
+  // what an interrupted write or a hand-created file looks like. Treating it as
+  // a parse error would block every command, including the form that could
+  // rewrite it. A non-empty file that fails to parse is different — it may hold
+  // values — so it is reported with the path and the recovery step.
+  if (raw.trim() === '') return null;
+
+  try {
+    return JSON.parse(raw) as T;
+  } catch (e: any) {
+    throw new PluginError(
+      `Failed to parse ${path}: ${e.message}\n` +
+        `Fix the JSON, or move the file away to start from an empty configuration.`,
+      'CONFIG_INVALID',
+    );
   }
 }
 

@@ -178,6 +178,11 @@ export function configToState(
  * cannot be represented. That is reported rather than skipped: dropping the entry
  * would delete it from the file the next time the form is saved, and the person
  * who could fix it is the one who is looking at the form right now.
+ * Three rejected inputs are rejected for the same reason — the entry would be
+ * stored under a key the plugin cannot read back: a name that is empty after
+ * trimming, a name that repeats another entry (the second body would overwrite
+ * the first), and a name that JSON does not keep as an own key. A form still
+ * showing the entry is the only place the reader can fix it.
  */
 export function stateToConfig(
   state: Record<string, unknown>,
@@ -194,9 +199,10 @@ export function stateToConfig(
 
     if (Array.isArray(arr)) {
       const obj: Record<string, unknown> = {};
+      const seen = new Set<string>();
       arr.forEach((item, index) => {
         if (!isPlainObject(item)) return;
-        const name = String(item[nameKey] ?? '');
+        const name = String(item[nameKey] ?? '').trim();
         if (!name) {
           throw new PluginError(
             `Entry ${index + 1} at ${mapping.statePath} has no "${nameKey}", so it cannot be ` +
@@ -204,8 +210,31 @@ export function stateToConfig(
             'CONFIG_INVALID',
           );
         }
+        if (!isSafeKey(name)) {
+          throw new PluginError(
+            `Entry ${index + 1} at ${mapping.statePath} is named "${name}", which cannot be an ` +
+              `object key in the config file. Choose another name and save again.`,
+            'CONFIG_INVALID',
+          );
+        }
+        if (seen.has(name)) {
+          throw new PluginError(
+            `Entry ${index + 1} at ${mapping.statePath} repeats the name "${name}". ` +
+              `Two entries cannot share a name, because the second would overwrite the first. ` +
+              `Give it a name of its own and save again.`,
+            'CONFIG_INVALID',
+          );
+        }
+        seen.add(name);
         const { [nameKey]: _ignored, ...rest } = item;
-        obj[name] = rest;
+        // defineProperty rather than assignment: a key such as `__proto__` would
+        // otherwise set the prototype and leave the object empty.
+        Object.defineProperty(obj, name, {
+          value: rest,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       });
       setAtPath(config, keys, obj);
     }
@@ -233,6 +262,16 @@ export function mergeSubmittedConfig(
     base = withoutPath(base, pointerToKeys(mapping.statePath));
   }
   return deepMerge(base, submitted);
+}
+
+/**
+ * Whether a collection entry name can be an own key of a plain object.
+ *
+ * `__proto__` and the other names Object.prototype defines are the only ones
+ * that need this protection; the list is short enough to state.
+ */
+function isSafeKey(name: string): boolean {
+  return name !== '__proto__' && name !== 'constructor' && name !== 'prototype';
 }
 
 /** A copy of `obj` with the value at `keys` removed; `obj` itself is untouched. */

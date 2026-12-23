@@ -421,6 +421,34 @@ test('POST /save refuses an entry the config file cannot address by name', async
   }
 });
 
+test('stateToConfig trims a name and refuses duplicates and prototype keys', () => {
+  // A name that is only whitespace cannot be selected later, and two entries
+  // with one name would silently overwrite each other.
+  assert.throws(
+    () => launchUI.stateToConfig({ connections: [{ _name: '   ', host: 'db' }] }, [{ statePath: '/connections' }]),
+    /has no "_name"/,
+  );
+  assert.throws(
+    () =>
+      launchUI.stateToConfig(
+        { connections: [{ _name: 'same', host: 'a' }, { _name: 'same', host: 'b' }] },
+        [{ statePath: '/connections' }],
+      ),
+    /repeats the name "same"/,
+  );
+  assert.throws(
+    () => launchUI.stateToConfig({ connections: [{ _name: '__proto__', host: 'db' }] }, [{ statePath: '/connections' }]),
+    /cannot be an object key/,
+  );
+
+  // A padded name is stored under its trimmed form.
+  const converted = launchUI.stateToConfig(
+    { connections: [{ _name: '  prod  ', host: 'db.prod' }] },
+    [{ statePath: '/connections' }],
+  );
+  assert.deepEqual(converted, { connections: { prod: { host: 'db.prod' } } });
+});
+
 test('POST /save rejects without CSRF token', async () => {
   const handle = launchUI.launchUI('test-schema-csrf', {
     output: mockOutput(),
