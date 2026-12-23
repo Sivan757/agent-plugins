@@ -3611,24 +3611,44 @@ function deepMerge(target, source) {
 }
 async function readConfigRaw(name) {
   const path = configPath(name);
+  let raw;
   try {
-    const raw = await readFile(path, "utf-8");
-    return JSON.parse(raw);
+    raw = await readFile(path, "utf-8");
   } catch (e) {
     if (e.code === "ENOENT") return null;
-    throw new PluginError("Failed to parse config", "CONFIG_INVALID");
+    throw new PluginError(`Failed to read ${path}: ${e.message}`, "CONFIG_INVALID");
+  }
+  if (raw.trim() === "") return null;
+  try {
+    return JSON.parse(raw);
+  } catch (e) {
+    throw new PluginError(
+      `Failed to parse ${path}: ${e.message}
+Fix the JSON, or move the file away to start from an empty configuration.`,
+      "CONFIG_INVALID"
+    );
   }
 }
 async function loadConfig(name) {
   const path = configPath(name);
   if (!existsSync(path)) return null;
   tightenStoredConfig(name);
+  let raw;
   try {
-    const raw = await readFile(path, "utf-8");
-    return JSON.parse(raw);
+    raw = await readFile(path, "utf-8");
   } catch (e) {
     if (e.code === "ENOENT") return null;
-    throw new PluginError("Failed to parse config", "CONFIG_INVALID");
+    throw new PluginError(`Failed to read configuration from ${path}: ${e.message}`, "CONFIG_INVALID");
+  }
+  if (raw.trim() === "") return null;
+  try {
+    return JSON.parse(raw);
+  } catch (e) {
+    throw new PluginError(
+      `Failed to parse ${path}: ${e.message}
+Fix the JSON, or move the file away to start from an empty configuration.`,
+      "CONFIG_INVALID"
+    );
   }
 }
 async function saveConfig(name, data, options = {}) {
@@ -3765,17 +3785,36 @@ function stateToConfig(state, collections) {
     const arr = getAtPath(state, keys);
     if (Array.isArray(arr)) {
       const obj = {};
+      const seen = /* @__PURE__ */ new Set();
       arr.forEach((item, index) => {
         if (!isPlainObject(item)) return;
-        const name = String(item[nameKey] ?? "");
+        const name = String(item[nameKey] ?? "").trim();
         if (!name) {
           throw new PluginError(
             `Entry ${index + 1} at ${mapping.statePath} has no "${nameKey}", so it cannot be written to the config file. Give every entry a name in the form and save again.`,
             "CONFIG_INVALID"
           );
         }
+        if (!isSafeKey(name)) {
+          throw new PluginError(
+            `Entry ${index + 1} at ${mapping.statePath} is named "${name}", which cannot be an object key in the config file. Choose another name and save again.`,
+            "CONFIG_INVALID"
+          );
+        }
+        if (seen.has(name)) {
+          throw new PluginError(
+            `Entry ${index + 1} at ${mapping.statePath} repeats the name "${name}". Two entries cannot share a name, because the second would overwrite the first. Give it a name of its own and save again.`,
+            "CONFIG_INVALID"
+          );
+        }
+        seen.add(name);
         const { [nameKey]: _ignored, ...rest } = item;
-        obj[name] = rest;
+        Object.defineProperty(obj, name, {
+          value: rest,
+          enumerable: true,
+          writable: true,
+          configurable: true
+        });
       });
       setAtPath(config, keys, obj);
     }
@@ -3788,6 +3827,9 @@ function mergeSubmittedConfig(current, submitted, collections) {
     base = withoutPath(base, pointerToKeys(mapping.statePath));
   }
   return deepMerge(base, submitted);
+}
+function isSafeKey(name) {
+  return name !== "__proto__" && name !== "constructor" && name !== "prototype";
 }
 function withoutPath(obj, keys) {
   const [head, ...rest] = keys;
