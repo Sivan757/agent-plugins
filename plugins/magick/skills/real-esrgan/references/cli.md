@@ -1,5 +1,9 @@
 # Real-ESRGAN CLI Reference
 
+## Install Or Locate
+
+If `command -v realesrgan-ncnn-vulkan` fails, download the portable archive for the current OS from the [official Real-ESRGAN releases](https://github.com/xinntao/Real-ESRGAN/releases) (for example, `realesrgan-ncnn-vulkan-<date>-macos.zip`), unzip it, and keep the executable beside its `models/` folder. Run it from that directory, or pass `-m <models-dir>`.
+
 ## Discovery & Input Probe
 
 Run a portable binary from its `models/` directory or pass `-m /path/to/models`:

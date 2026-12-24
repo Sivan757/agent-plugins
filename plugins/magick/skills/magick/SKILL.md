@@ -3,7 +3,9 @@ name: magick
 description: >-
   Generate, execute, and verify ImageMagick workflows (conversion, resizing,
   normalization, compositing, mockups, watermarks, chroma-key cutouts, montage,
-  PDF/SVG rasterization, and alpha/visual QA).
+  PDF/SVG rasterization, and alpha/visual QA). Use when the user asks to resize,
+  crop, composite, watermark, annotate, or rasterize images and PDF/SVG files
+  with ImageMagick.
 ---
 
 # Magick
@@ -21,7 +23,7 @@ Use ImageMagick for deterministic geometry, color, compositing, metadata, and ra
 
    ```bash
    magick -version
-   magick -list format | rg 'WEBP|AVIF|HEIC|PDF|SVG|JXL'
+   magick -list format | grep -E 'WEBP|AVIF|HEIC|PDF|SVG|JXL'
    magick identify -format 'format=%m size=%wx%h channels=%[channels] colorspace=%[colorspace] bytes=%b\n' input.png
    ```
 2. **Process** (respect left-to-right operation order; write to a new path or `mogrify -path out/`):

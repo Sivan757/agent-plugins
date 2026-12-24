@@ -3,7 +3,8 @@ name: real-esrgan
 description: >-
   Run and verify local Real-ESRGAN super-resolution and clarity enhancement via
   realesrgan-ncnn-vulkan paired with ImageMagick for alpha, DPI metadata,
-  canvas placement, and visual QA.
+  canvas placement, and visual QA. Use when the user asks to upscale, enlarge,
+  or enhance the clarity of photos, illustrations, product art, or cutouts.
 ---
 
 # Real-ESRGAN
@@ -23,6 +24,8 @@ Use `realesrgan-ncnn-vulkan` for perceptual super-resolution of photos, illustra
    command -v realesrgan-ncnn-vulkan && realesrgan-ncnn-vulkan -h
    magick identify -format 'format=%m size=%wx%h res=%x,%y %[units] channels=%[channels] bytes=%b\n' input.png
    ```
+
+   If `realesrgan-ncnn-vulkan` is missing, follow [Install Or Locate](references/cli.md#install-or-locate) before claiming upscaled output.
 2. **Choose target & model**: for a large print canvas built from a small cutout, upscale the **cutout first** and place it via `magick`, rather than upscaling the enlarged canvas.
 3. **Run to a new path**:
 

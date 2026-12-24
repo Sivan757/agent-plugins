@@ -3,7 +3,8 @@ name: withoutbg
 description: >-
   Run and verify withoutbg AI background removal (local open-source or Pro API)
   for transparent PNG/WebP cutouts of photos, products, people, and apparel,
-  with alpha and visual QA.
+  with alpha and visual QA. Use when the user asks to remove an image background
+  or make a transparent cutout of a photo, product, person, or apparel.
 ---
 
 # withoutbg

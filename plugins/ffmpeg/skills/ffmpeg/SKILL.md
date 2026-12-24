@@ -3,7 +3,9 @@ name: ffmpeg
 description: >-
   Generate, execute, and verify FFmpeg and ffprobe commands for video, audio,
   and image processing (transcode, trim, crop, scale, filtergraphs, concat,
-  HLS, audio extraction/mixing, GIF/WebP/APNG, metadata).
+  HLS, audio extraction/mixing, GIF/WebP/APNG, metadata). Use when the user
+  asks to convert, compress, trim, extract, or inspect media files, or to edit
+  video, audio, or images with FFmpeg.
 ---
 
 # FFmpeg
