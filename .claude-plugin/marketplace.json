@@ -47,6 +47,12 @@
       "description": "Image processing workflows combining ImageMagick transforms, Real-ESRGAN upscaling, and withoutbg background removal with alpha and DPI verification."
     },
     {
+      "name": "prompt-debias",
+      "version": "0.1.0",
+      "source": "./plugins/prompt-debias",
+      "description": "提示词去偏插件：将口语化、碎片化或自带立场偏向的原始提问重构为去偏、结构化的高信噪比 Prompt，降低大模型隐性用户画像偏差（低估降维、权威迎合、多轮锚定惯性）。"
+    },
+    {
       "name": "shopify-ai-toolkit",
       "description": "Shopify development toolkit — themes, apps, Storefront API, Hydrogen, checkout extensions, Polaris, POS, and Liquid templating",
       "source": {

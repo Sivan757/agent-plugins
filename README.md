@@ -27,6 +27,7 @@ read — no build step stands between the two.
 - **Process media** — compress, convert, resize, upscale, and cut out images, audio, and video
 - **Draft official documents** — build and verify GB/T 9704 Chinese official Word documents and official presentation decks
 - **Decide with a framework** — work an ambiguous problem through an authoritative model chosen for the domain
+- **De-bias the prompt** — rewrite a rough, loaded, or fragmented question into a structured prompt before the model answers
 - **Keep personal execution moving** — TickTick tasks and habits without opening another web UI
 - **Handle credentials** — read configuration redacted, and edit it through a local browser form instead of pasting secrets into chat
 
@@ -39,6 +40,7 @@ These are the kinds of jobs this collection is built for:
 - "Remove the background from these product photos"
 - "Draft a GB/T 9704 compliant official notice in Word"
 - "Create a TickTick task for today's release checklist"
+- "Rewrite my rambling question into a prompt that won't just agree with me"
 
 ## Requirements
 
@@ -96,6 +98,12 @@ Plugins that only carry skills need nothing beyond Claude Code.
 | Plugin | What it does |
 | --- | --- |
 | [consulting-advisor](plugins/consulting-advisor) | Work through an ambiguous problem with an authoritative framework, chosen for the domain |
+
+### Reframe the prompt
+
+| Plugin | What it does |
+| --- | --- |
+| [prompt-debias](plugins/prompt-debias) | Turn a casual, fragmented, or leading question into a structured, de-biased prompt with explicit constraints and output shape |
 
 ### Manage personal execution
 

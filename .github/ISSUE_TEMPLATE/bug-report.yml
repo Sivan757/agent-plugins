@@ -15,6 +15,7 @@ body:
         - database
         - ffmpeg
         - magick
+        - prompt-debias
         - ticktick
         - other
     validations:
